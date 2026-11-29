@@ -57,3 +57,9 @@ async def local_research(req: ResearchRequest):
         raise HTTPException(status_code=502, detail=f"Ollama returned HTTP {exc.response.status_code}.")
     except httpx.TimeoutException:
         raise HTTPException(status_code=504, detail="Local model request timed out.")
+if Path("dist").exists():
+    app.mount(
+        "/",
+        StaticFiles(directory="dist", html=True),
+        name="frontend"
+    )
