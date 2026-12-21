@@ -881,7 +881,7 @@ def empty_dashboard(strategy: dict):
 
 
 @app.get("/api/universe/discover")
-def discover_universe(limit: int = 150):
+def discover_universe(limit: int = 150, search: str = ""):
     """Build a preliminary US common-stock universe without depending on rate-limited screeners.
 
     SEC's public company ticker file is the resilient fallback. It supplies
@@ -906,7 +906,7 @@ def discover_universe(limit: int = 150):
         for row in rows:
             ticker = str(row.get("ticker") or "").strip().upper()
             name = str(row.get("title") or "").strip()
-            if not ticker or len(ticker) > 5 or not ticker.isalpha():
+            if not ticker or len(ticker) > 6 or any(ch not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ.-" for ch in ticker):
                 continue
             upper_name = name.upper()
             if any(term in upper_name for term in (
@@ -972,11 +972,18 @@ def discover_universe(limit: int = 150):
             detail=f"Free universe discovery is temporarily unavailable. {detail}. The Nasdaq/Yahoo quote screeners are rate-limited, so Atlas is avoiding repeated requests. Retry later."
         )
 
-    # SEC directory order is not a quality ranking. Alphabetize for stable,
-    # repeatable results and explicitly mark this as an unqualified seed list.
+    # Search across the full directory before limiting results, so users can
+    # find a specific ticker or company name even if it is outside the first page.
+    search_term = (search or "").strip().lower()
+    if search_term:
+        candidates = [c for c in candidates if search_term in c["ticker"].lower() or search_term in c["name"].lower()]
+    # Directory order is not a quality ranking. Alphabetize for stable results.
     candidates.sort(key=lambda item: item["ticker"])
+    if search_term and not candidates:
+        raise HTTPException(404, f"No issuer matched '{search.strip()}' in the public directory.")
     return {
         "source": source,
+        "search_query": search_term or None,
         "as_of": datetime.now(timezone.utc).isoformat(),
         "criteria": {"listing": "U.S. public issuer directory", "price_verified": False, "market_cap_verified": False, "liquidity_verified": False},
         "count": min(len(candidates), limit),
