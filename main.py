@@ -188,6 +188,14 @@ def init_db():
             note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
             total_after REAL NOT NULL, reserved_after REAL NOT NULL
         )"""))
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS strategy_positions (
+            ticker TEXT PRIMARY KEY, shares REAL NOT NULL, average_cost REAL NOT NULL,
+            first_purchase_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        )"""))
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS strategy_position_trades (
+            id INTEGER PRIMARY KEY, ticker TEXT NOT NULL, shares REAL NOT NULL,
+            price REAL NOT NULL, total_cost REAL NOT NULL, created_at TEXT NOT NULL
+        )"""))
         cash_count = conn.execute(text("SELECT COUNT(*) FROM strategy_cash_state WHERE id=1")).scalar() or 0
         if not cash_count:
             now = datetime.now(timezone.utc).isoformat()
@@ -1072,9 +1080,18 @@ def get_strategy_stocks():
             quote=conn.execute(text("SELECT close,price_date FROM market_price_cache WHERE ticker=:t ORDER BY price_date DESC LIMIT 1"),{"t":r[0]}).first()
             latest_price=float(quote[0]) if quote and quote[0] is not None else rec.get("price")
             price_date=quote[1] if quote else rec.get("data_as_of")
+            pos=conn.execute(text("SELECT shares,average_cost,first_purchase_at FROM strategy_positions WHERE ticker=:t"),{"t":r[0]}).first()
+            shares=float(pos[0]) if pos else 0.0
+            avg=float(pos[1]) if pos else None
+            market_value=shares*float(latest_price) if shares and latest_price else 0.0
+            cost_basis=shares*avg if shares and avg else 0.0
+            pnl=market_value-cost_basis
             output.append({"ticker":r[0],"added_at":r[1],"recommendation":rec,
                            "current_price":round(float(latest_price),2) if latest_price is not None else None,
-                           "price_as_of":price_date})
+                           "price_as_of":price_date,"shares_owned":shares,"average_purchase_price":round(avg,2) if avg is not None else None,
+                           "cost_basis":round(cost_basis,2),"market_value":round(market_value,2),
+                           "unrealized_pnl":round(pnl,2),"unrealized_pnl_pct":round(pnl/cost_basis*100,2) if cost_basis else None,
+                           "first_purchase_at":pos[2] if pos else None})
     return {"stocks":output}
 
 @app.post("/api/strategy/stocks")
@@ -1090,6 +1107,35 @@ def add_strategy_stock(payload:dict[str,Any]):
 def remove_strategy_stock(ticker:str):
     with engine.begin() as conn: conn.execute(text("DELETE FROM strategy_selected_stocks WHERE ticker=:t"),{"t":ticker.upper()})
     return get_strategy_stocks()
+
+@app.post("/api/strategy/purchase")
+def record_strategy_purchase(payload:dict[str,Any]):
+    ticker=str(payload.get("ticker","")).strip().upper()
+    try:
+        shares=float(payload.get("shares",0)); price=round(float(payload.get("price",0)),4)
+    except (TypeError,ValueError): raise HTTPException(422,"Enter valid shares and purchase price.")
+    if not ticker or not math.isfinite(shares) or shares<=0 or not float(shares).is_integer() or not math.isfinite(price) or price<=0:
+        raise HTTPException(422,"Ticker and purchase price must be valid; share quantity must be a positive whole number.")
+    if shares>1000000: raise HTTPException(422,"Share quantity is too large.")
+    amount=round(shares*price,2); now=datetime.now(timezone.utc).isoformat()
+    with engine.begin() as conn:
+        state=conn.execute(text("SELECT total_cash,reserved_cash FROM strategy_cash_state WHERE id=1")).first()
+        total,reserved=(float(state[0]),float(state[1])) if state else (10000.0,0.0)
+        available=total-reserved
+        if amount>available+0.001: raise HTTPException(400,f"Purchase costs {amount:.2f}, but only {available:.2f} is available.")
+        pos=conn.execute(text("SELECT shares,average_cost,first_purchase_at FROM strategy_positions WHERE ticker=:t"),{"t":ticker}).first()
+        old_shares,old_avg=(float(pos[0]),float(pos[1])) if pos else (0.0,0.0)
+        new_shares=old_shares+shares; new_avg=((old_shares*old_avg)+(shares*price))/new_shares
+        if pos:
+            conn.execute(text("UPDATE strategy_positions SET shares=:s,average_cost=:a,updated_at=:d WHERE ticker=:t"),{"s":new_shares,"a":new_avg,"d":now,"t":ticker})
+        else:
+            conn.execute(text("INSERT INTO strategy_positions(ticker,shares,average_cost,first_purchase_at,updated_at) VALUES (:t,:s,:a,:d,:d)"),{"t":ticker,"s":new_shares,"a":new_avg,"d":now})
+        conn.execute(text("UPDATE strategy_cash_state SET total_cash=:t,updated_at=:d WHERE id=1"),{"t":round(total-amount,2),"d":now})
+        tid=int(conn.execute(text("SELECT COALESCE(MAX(id),0)+1 FROM strategy_position_trades")).scalar())
+        conn.execute(text("INSERT INTO strategy_position_trades(id,ticker,shares,price,total_cost,created_at) VALUES (:i,:t,:s,:p,:c,:d)"),{"i":tid,"t":ticker,"s":shares,"p":price,"c":amount,"d":now})
+        cash_id=int(conn.execute(text("SELECT COALESCE(MAX(id),0)+1 FROM strategy_cash_transactions")).scalar())
+        conn.execute(text("INSERT INTO strategy_cash_transactions(id,action,amount,note,created_at,total_after,reserved_after) VALUES (:i,'purchase',:a,:n,:d,:t,:r)"),{"i":cash_id,"a":amount,"n":f"Purchase {shares:g} {ticker} @ ${price:.4f}","d":now,"t":round(total-amount,2),"r":reserved})
+    return {"stocks":get_strategy_stocks()["stocks"],"cash":get_strategy_cash()}
 
 @app.get("/api/cash")
 def get_strategy_cash():
