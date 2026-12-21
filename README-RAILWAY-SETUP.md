@@ -84,3 +84,8 @@ The Watchlist tab includes **Auto-build your universe**, which calls `GET /api/u
 ## My Strategy refresh timestamp
 
 The My Strategy header now shows the local date and time when the most recent on-demand price refresh completed. If a refresh is still running in the background, the completion timestamp is not advanced until a later completed refresh. The timestamp records when Atlas completed its price refresh request; it does not mean the Yahoo Finance quote itself is an intraday/live quote.
+
+
+## My Strategy mobile header layout repair
+
+The My Strategy section header now uses a dedicated responsive grid. On mobile, the eyebrow/title/description occupy the full panel width and the Refresh Prices button plus last-refreshed timestamp sit below the copy. This prevents the refresh control from compressing the text into a narrow vertical column or overlapping the header.

@@ -661,3 +661,101 @@ body {
   .strategyRefreshControl .secondaryButton{width:100%;justify-content:center}
   .strategyPriceRefreshTime{text-align:center;font-size:9px}
 }
+
+
+/* My Strategy header: keep copy full-width and refresh controls in their own row */
+.myStrategyHeader{
+  display:grid!important;
+  grid-template-columns:minmax(0,1fr) auto;
+  align-items:start!important;
+  column-gap:18px!important;
+  row-gap:12px!important;
+  width:100%;
+}
+.myStrategyHeaderCopy{
+  display:block!important;
+  width:100%;
+  min-width:0;
+  max-width:none;
+}
+.myStrategyHeaderCopy .eyebrow{
+  max-width:100%;
+  line-height:1.35;
+  overflow-wrap:normal;
+  word-break:normal;
+}
+.myStrategyHeaderCopy h2{
+  white-space:normal;
+  word-break:normal;
+  margin-top:7px!important;
+}
+.myStrategyHeaderCopy p{
+  max-width:620px;
+  line-height:1.55;
+  overflow-wrap:normal;
+  word-break:normal;
+}
+.myStrategyHeader .strategyRefreshControl{
+  grid-column:2;
+  grid-row:1;
+  width:auto;
+  min-width:185px;
+  max-width:250px;
+  align-items:stretch;
+}
+.myStrategyHeader .strategyRefreshControl .secondaryButton{
+  width:100%;
+  white-space:nowrap;
+}
+.myStrategyHeader .strategyPriceRefreshTime{
+  text-align:right;
+}
+@media(max-width:760px){
+  .myStrategyHeader{
+    grid-template-columns:minmax(0,1fr)!important;
+    row-gap:13px!important;
+    align-items:start!important;
+  }
+  .myStrategyHeaderCopy{
+    grid-column:1;
+    grid-row:1;
+    width:100%;
+    min-width:0;
+  }
+  .myStrategyHeaderCopy .eyebrow{
+    max-width:100%;
+    font-size:9px;
+    letter-spacing:1.8px;
+    line-height:1.45;
+  }
+  .myStrategyHeaderCopy h2{
+    font-size:18px!important;
+    line-height:1.25;
+    margin:6px 0 4px!important;
+  }
+  .myStrategyHeaderCopy p{
+    display:block;
+    width:100%;
+    max-width:none;
+    font-size:11px!important;
+    line-height:1.5!important;
+  }
+  .myStrategyHeader .strategyRefreshControl{
+    grid-column:1;
+    grid-row:2;
+    width:100%;
+    min-width:0;
+    max-width:none;
+    align-items:stretch;
+  }
+  .myStrategyHeader .strategyRefreshControl .secondaryButton{
+    width:100%;
+    min-height:44px;
+    justify-content:center;
+  }
+  .myStrategyHeader .strategyPriceRefreshTime{
+    text-align:left;
+    font-size:9px;
+    line-height:1.4;
+  }
+}
