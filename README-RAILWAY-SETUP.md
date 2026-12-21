@@ -4,14 +4,9 @@ This is an overlay package for the existing Atlas repository. It replaces the cu
 
 ## Files to upload/replace
 
-- `frontend/App.tsx` -> replace repository root `App.tsx`
-- `frontend/styles.css` -> replace repository root `styles.css`
-- `backend/main.py` -> replace repository root `main.py`
-- `backend/requirements.txt` -> replace repository root `requirements.txt`
-- `backend/package.json` -> replace repository root `package.json`
-- `Dockerfile` -> add/replace repository root `Dockerfile` (recommended for a predictable single-service build)
+This ZIP contains the seven updated files directly at its root: `App.tsx`, `styles.css`, `main.py`, `requirements.txt`, `package.json`, `Dockerfile`, and `README-RAILWAY-SETUP.md`.
 
-Do not upload the `frontend/` and `backend/` folders as new nested application folders. Copy each file's contents into the matching existing root file, or upload them to the root with the listed names.
+Upload/replace those files at the root of the existing Atlas repository. Keep the repository's existing Vite entry files and configuration (such as `index.html`, `main.tsx`, and `tsconfig` files) unless you have a separate reason to change them. Do not create nested `frontend/` or `backend/` folders.
 
 ## Important implementation notes
 
@@ -46,10 +41,13 @@ With the included Dockerfile, Railway builds the frontend and installs the Pytho
 
 ### Market-data request reduction
 - Loading or refreshing the dashboard no longer starts a Yahoo Finance download. Use **Run stock screen** to request market data.
-- Stock prices and volume are fetched in batches of 15 symbols, with one retry for a failed batch.
-- Per-symbol `Ticker.get_info()` requests are disabled because they cause excessive Yahoo Finance requests. Quality and valuation factors use neutral scores until a separate fundamentals data source is configured.
-- A completed screen is cached in process for 20 minutes for the same strategy. The cache resets when the service restarts or redeploys.
-- Yahoo Finance can still rate-limit the service. This change reduces request volume but cannot guarantee uninterrupted data access.
+- Daily OHLCV price history is cached persistently in the configured database (`market_price_cache`), shared across Railway replicas when PostgreSQL is used. Cached history is reused by the screener, Strategy Lab, and backtester.
+- The provider request layer serializes downloads, requests at most five symbols per batch, pauses between batches, and uses bounded exponential retries for transient errors.
+- When Yahoo Finance returns a rate-limit response, Atlas records a 30-minute provider cooldown in the database and stops retrying during that window. It uses saved history where available rather than repeatedly calling Yahoo.
+- Price data more than four calendar days old is marked stale. The stock screener withholds recommendations when the SPY benchmark is stale or unavailable and excludes stale individual symbols.
+- `/api/market-data/status` reports cache coverage, the latest/oldest cached dates, and whether the provider cooldown is active.
+- Per-symbol `Ticker.get_info()` requests remain disabled; quality and valuation factors use neutral scores until a separate fundamentals data source is configured.
+- Yahoo Finance remains unofficial and can still rate-limit or return incomplete data. Persistent caching reduces repeat requests but does not guarantee uninterrupted fresh data.
 
 
 ### Atlas default scoring profile and target levels
@@ -66,7 +64,7 @@ With the included Dockerfile, Railway builds the frontend and installs the Pytho
 - Regime profiles automatically adjust the screening weights: bull trend favors momentum/relative strength; bear and high-volatility regimes favor risk/liquidity; range-bound regimes use a more balanced defensive profile.
 - The Overview shows the detected regime and active weights after a stock screen.
 - Strategy Lab compares the saved fixed-weight profile with the regime-adaptive profile using rolling out-of-sample windows: 126 sessions of warm-up followed by non-overlapping 21-session holding periods. It also reports SPY benchmark performance.
-- The walk-forward comparison downloads historical prices in batches. It may take a while and Yahoo Finance can still rate-limit it.
+- The walk-forward comparison reuses the persistent price-history cache and only requests missing or stale history. It may still need a larger initial historical download and Yahoo Finance can still rate-limit it.
 - This is a historical model comparison, not an optimizer trained on future returns. No guarantee of higher future performance. The simulation equal-weights selected stocks and does not yet model intraday stop/target execution, taxes, borrowing, or all transaction costs.
 - The Atlas Market Watch ChatGPT task separately checks market context and meaningful watchlist changes on weekdays. It cannot read Atlas's private Railway database; it uses available public market information and only reports levels when grounded in a current Atlas screen or user-supplied levels.
 

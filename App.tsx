@@ -60,7 +60,7 @@ function App() {
       const r = await fetch(`${API}/api/dashboard`);
       if (!r.ok) throw new Error(await r.text());
       const d = await r.json(); setStrategy(d.strategy); setTickerText(d.strategy.universe.join(", "));
-      setDashboard(d); setMessage(d.data_status === "daily_unofficial" ? "Latest available daily quotes retrieved from Yahoo Finance via yfinance (unofficial; not an intraday feed)." : d.data_status === "not_run" ? "Ready to screen. Market data is requested only when you select Run stock screen." : "No usable quotes available. Yahoo Finance may be rate-limiting requests.");
+      setDashboard(d); setMessage(d.data_status === "daily_unofficial" ? "Latest available daily quotes retrieved from Yahoo Finance via yfinance (unofficial; not an intraday feed)." : d.data_status === "cached_daily" ? "Screen results are using saved daily price history. Check the data warnings for any stale symbols or provider cooldown." : d.data_status === "not_run" ? "Ready to screen. Market data is requested only when you select Run stock screen." : "No usable quotes available. Check market-data warnings and provider status.");
     } catch(e:any) { setError(e.message || "Unable to load Atlas."); }
     finally { setLoading(false); }
   };

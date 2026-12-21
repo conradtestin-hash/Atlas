@@ -3,6 +3,7 @@ import math
 import os
 import time
 import threading
+import random
 from datetime import datetime, timezone, timedelta
 from typing import Any
 
@@ -38,6 +39,12 @@ _SCREEN_CACHE_LOCK = threading.Lock()
 _SCREEN_CACHE_TTL_SECONDS = 20 * 60
 _LAB_CACHE = {}
 _LAB_CACHE_TTL_SECONDS = 6 * 60 * 60
+# Yahoo is an unofficial source. Keep requests serialized and honor a persistent
+# provider cooldown so repeated dashboard refreshes cannot amplify a rate limit.
+_MARKET_DATA_LOCK = threading.Lock()
+_PROVIDER_COOLDOWN_SECONDS = 30 * 60
+_MARKET_DATA_BATCH_SIZE = 5
+_MARKET_DATA_BATCH_PAUSE_SECONDS = 2.5
 
 class StrategyPayload(BaseModel):
     name: str = Field(min_length=2, max_length=80)
@@ -87,6 +94,16 @@ def init_db():
         conn.execute(text("""CREATE TABLE IF NOT EXISTS strategy_lab_runs (
             id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, strategy_name TEXT NOT NULL,
             results TEXT NOT NULL
+        )"""))
+        # Shared across replicas when DATABASE_URL points to PostgreSQL.
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS market_price_cache (
+            ticker TEXT NOT NULL, price_date TEXT NOT NULL,
+            open REAL, high REAL, low REAL, close REAL, volume REAL,
+            cached_at TEXT NOT NULL, PRIMARY KEY (ticker, price_date)
+        )"""))
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS market_data_provider_state (
+            provider TEXT PRIMARY KEY, cooldown_until REAL NOT NULL DEFAULT 0,
+            last_error TEXT, updated_at TEXT NOT NULL
         )"""))
         count = conn.execute(text("SELECT COUNT(*) FROM strategies")).scalar()
         if not count:
@@ -217,6 +234,183 @@ def score_candidate(ticker: str, hist, info: dict, strategy: dict, benchmark_ret
         "_sector":"Unknown"
     }
 
+def _extract_ticker_history(raw, ticker, batch_size):
+    """Normalize yfinance's single- and multi-ticker response for one symbol."""
+    import pandas as pd
+    if raw is None or raw.empty:
+        return None
+    try:
+        if batch_size == 1:
+            hist = raw.copy()
+        elif getattr(raw.columns, "nlevels", 1) > 1:
+            level0 = raw.columns.get_level_values(0)
+            level1 = raw.columns.get_level_values(1)
+            if ticker in level0:
+                hist = raw[ticker].copy()
+            elif ticker in level1:
+                hist = raw.xs(ticker, axis=1, level=1).copy()
+            else:
+                return None
+        else:
+            hist = raw.copy()
+        hist = hist.rename(columns={str(c).title(): str(c).title() for c in hist.columns})
+        needed = ["Open", "High", "Low", "Close", "Volume"]
+        if not all(col in hist.columns for col in needed):
+            return None
+        hist = hist[needed].copy()
+        hist.index = pd.to_datetime(hist.index).tz_localize(None) if getattr(hist.index, "tz", None) else pd.to_datetime(hist.index)
+        hist = hist[~hist.index.duplicated(keep="last")].sort_index()
+        return hist.dropna(subset=["Close"])
+    except Exception:
+        return None
+
+
+def _load_cached_histories(tickers):
+    import pandas as pd
+    output = {}
+    if not tickers:
+        return output
+    with engine.connect() as conn:
+        rows = []
+        for ticker in tickers:
+            rows.extend(conn.execute(text("""SELECT ticker,price_date,open,high,low,close,volume
+                FROM market_price_cache WHERE ticker=:ticker ORDER BY price_date"""),
+                {"ticker": ticker}).all())
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(row[0], []).append(row)
+    for ticker, values in grouped.items():
+        frame = pd.DataFrame(values, columns=["ticker", "date", "Open", "High", "Low", "Close", "Volume"])
+        frame["date"] = pd.to_datetime(frame["date"])
+        frame = frame.set_index("date").drop(columns=["ticker"])
+        for col in ["Open", "High", "Low", "Close", "Volume"]:
+            frame[col] = pd.to_numeric(frame[col], errors="coerce")
+        output[ticker] = frame.dropna(subset=["Close"])
+    return output
+
+
+def _save_cached_history(ticker, hist):
+    if hist is None or hist.empty:
+        return
+    now_iso = datetime.now(timezone.utc).isoformat()
+    rows = []
+    for idx, row in hist.iterrows():
+        day = idx.strftime("%Y-%m-%d")
+        def val(key):
+            value = row.get(key)
+            try:
+                return float(value) if value is not None and math.isfinite(float(value)) else None
+            except Exception:
+                return None
+        rows.append({"ticker": ticker, "day": day, "o": val("Open"), "h": val("High"),
+                     "l": val("Low"), "c": val("Close"), "v": val("Volume"), "cached": now_iso})
+    # PostgreSQL and modern SQLite both support this portable conflict clause.
+    with engine.begin() as conn:
+        conn.execute(text("""INSERT INTO market_price_cache
+            (ticker,price_date,open,high,low,close,volume,cached_at)
+            VALUES (:ticker,:day,:o,:h,:l,:c,:v,:cached)
+            ON CONFLICT (ticker,price_date) DO UPDATE SET
+                open=excluded.open, high=excluded.high, low=excluded.low,
+                close=excluded.close, volume=excluded.volume, cached_at=excluded.cached_at"""), rows)
+
+
+def _provider_cooldown_until():
+    with engine.connect() as conn:
+        row = conn.execute(text("SELECT cooldown_until FROM market_data_provider_state WHERE provider='yahoo' ")).first()
+    return float(row[0]) if row else 0.0
+
+
+def _set_provider_cooldown(seconds, error):
+    until = time.time() + seconds
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with engine.begin() as conn:
+        exists = conn.execute(text("SELECT 1 FROM market_data_provider_state WHERE provider='yahoo'")).first()
+        if exists:
+            conn.execute(text("UPDATE market_data_provider_state SET cooldown_until=:u,last_error=:e,updated_at=:d WHERE provider='yahoo'"),
+                         {"u": until, "e": str(error)[:500], "d": now_iso})
+        else:
+            conn.execute(text("INSERT INTO market_data_provider_state(provider,cooldown_until,last_error,updated_at) VALUES ('yahoo',:u,:e,:d)"),
+                         {"u": until, "e": str(error)[:500], "d": now_iso})
+
+
+def fetch_market_histories(tickers, period="1y", min_observations=80):
+    """Read PostgreSQL/SQLite cache first, then make paced Yahoo requests only as needed.
+
+    Returns (histories, status) where status includes provider/cache warnings.
+    Cached data remains usable during a provider outage, but its age is explicit.
+    """
+    import pandas as pd
+    symbols = list(dict.fromkeys(str(x).upper() for x in tickers if x))
+    histories = _load_cached_histories(symbols)
+    days_requested = 730 if period == "2y" else 365
+    cutoff = pd.Timestamp.now().normalize() - pd.Timedelta(days=days_requested - 10)
+    today = pd.Timestamp.now().normalize()
+    needs_refresh = []
+    for ticker in symbols:
+        hist = histories.get(ticker)
+        if hist is None or len(hist) < min_observations or hist.index.min() > cutoff:
+            needs_refresh.append(ticker)
+        elif (today - pd.Timestamp(hist.index.max()).normalize()).days > 4:
+            needs_refresh.append(ticker)
+
+    warnings = []
+    downloaded = 0
+    rate_limited = False
+    with _MARKET_DATA_LOCK:
+        cooldown = _provider_cooldown_until()
+        if needs_refresh and cooldown > time.time():
+            wait_mins = max(1, int((cooldown - time.time()) / 60))
+            warnings.append(f"Yahoo Finance is in a {wait_mins}-minute cooldown after rate limiting. Using saved price history where available.")
+        else:
+            for offset in range(0, len(needs_refresh), _MARKET_DATA_BATCH_SIZE):
+                batch = needs_refresh[offset:offset + _MARKET_DATA_BATCH_SIZE]
+                raw = None
+                for attempt in range(3):
+                    try:
+                        raw = yf.download(batch, period=period, interval="1d", auto_adjust=True,
+                                          group_by="ticker", progress=False, threads=False, timeout=25)
+                        if raw is not None and not raw.empty:
+                            break
+                    except Exception as exc:
+                        message = f"{type(exc).__name__}: {exc}"
+                        if "ratelimit" in message.lower() or "too many requests" in message.lower():
+                            rate_limited = True
+                            _set_provider_cooldown(_PROVIDER_COOLDOWN_SECONDS, message)
+                            warnings.append("Yahoo Finance rate-limited the request. Atlas saved the cooldown and will use cached history until it expires.")
+                            raw = None
+                            break
+                        raw = None
+                        if attempt < 2:
+                            time.sleep((3 * (2 ** attempt)) + random.uniform(0.2, 1.0))
+                if raw is None or raw.empty:
+                    if not rate_limited:
+                        warnings.append(f"Yahoo Finance did not return the {', '.join(batch)} batch; saved history will be used where available.")
+                else:
+                    for ticker in batch:
+                        hist = _extract_ticker_history(raw, ticker, len(batch))
+                        if hist is not None and not hist.empty:
+                            _save_cached_history(ticker, hist)
+                            histories[ticker] = hist
+                            downloaded += 1
+                if rate_limited:
+                    break
+                if offset + _MARKET_DATA_BATCH_SIZE < len(needs_refresh):
+                    time.sleep(_MARKET_DATA_BATCH_PAUSE_SECONDS + random.uniform(0.0, 1.0))
+
+    missing = [ticker for ticker in symbols if ticker not in histories or len(histories[ticker]) < min_observations]
+    stale = [ticker for ticker in symbols if ticker in histories and (today - pd.Timestamp(histories[ticker].index.max()).normalize()).days > 4]
+    if missing:
+        warnings.append(f"Price history unavailable or too short for {len(missing)} symbol(s): {', '.join(missing[:12])}{'…' if len(missing)>12 else ''}.")
+    if stale:
+        warnings.append(f"Cached prices for {len(stale)} symbol(s) are more than four calendar days old; treat signals as stale.")
+    if downloaded:
+        warnings.append(f"Updated saved daily price history for {downloaded} symbol(s).")
+    status = {"downloaded": downloaded, "cached": len(histories), "missing": missing,
+              "stale": stale, "rate_limited": rate_limited or _provider_cooldown_until() > time.time(),
+              "warnings": warnings}
+    return histories, status
+
+
 def run_screen(strategy: dict):
     cache_key = json.dumps(strategy, sort_keys=True)
     now = time.time()
@@ -229,48 +423,16 @@ def run_screen(strategy: dict):
     candidates, warnings = [], []
     benchmark_return = None
     all_symbols = list(dict.fromkeys(["SPY"] + tickers))
-    histories, failed_batches = {}, []
-
-    # Fetch daily price/volume data in moderate batches, with one retry.
-    # Do not call Ticker.get_info() for each symbol.
-    for start_idx in range(0, len(all_symbols), 15):
-        batch = all_symbols[start_idx:start_idx + 15]
-        raw = None
-        for attempt in range(2):
-            try:
-                raw = yf.download(
-                    batch, period="1y", interval="1d", auto_adjust=True,
-                    group_by="ticker", progress=False, threads=False, timeout=20
-                )
-                if raw is not None and not raw.empty:
-                    break
-            except Exception:
-                raw = None
-            if attempt == 0:
-                time.sleep(5)
-
-        if raw is None or raw.empty:
-            failed_batches.append(batch)
-            continue
-
-        for ticker in batch:
-            try:
-                if len(batch) == 1:
-                    hist = raw.copy()
-                elif hasattr(raw.columns, "nlevels") and raw.columns.nlevels > 1:
-                    if ticker not in raw.columns.get_level_values(0):
-                        continue
-                    hist = raw[ticker].dropna(how="all")
-                else:
-                    hist = raw.copy()
-                if hist is not None and not hist.empty:
-                    histories[ticker] = hist
-            except Exception:
-                continue
+    histories, data_status = fetch_market_histories(all_symbols, period="1y", min_observations=80)
 
     sp = histories.get("SPY")
     market = classify_market_regime(sp) if sp is not None else classify_market_regime(None)
     effective_weights = weights_for_regime(market["regime"])
+    benchmark_stale = "SPY" in data_status["stale"]
+    if sp is None:
+        warnings.append("SPY benchmark history is unavailable. Market regime is unknown; recommendations are withheld until benchmark data is available.")
+    elif benchmark_stale:
+        warnings.append("SPY benchmark history is stale. Recommendations are withheld until a recent benchmark price history is available.")
     if sp is not None:
         try:
             sp_close = sp["Close"].dropna()
@@ -281,7 +443,9 @@ def run_screen(strategy: dict):
     effective_strategy = dict(strategy)
     effective_strategy["weights"] = effective_weights
 
-    for ticker in tickers:
+    for ticker in ([] if sp is None or benchmark_stale else tickers):
+        if ticker in data_status["stale"]:
+            continue
         hist = histories.get(ticker)
         if hist is None or hist.empty:
             continue
@@ -295,12 +459,7 @@ def run_screen(strategy: dict):
         except Exception:
             continue
 
-    if failed_batches:
-        failed_count = sum(len(batch) for batch in failed_batches)
-        warnings.append(
-            f"Yahoo Finance did not return data for some symbols ({failed_count} symbols in failed batches). "
-            "The provider may be rate-limiting requests; wait before retrying."
-        )
+    warnings.extend(data_status["warnings"])
     if not candidates:
         warnings.append(
             "No symbols qualified. Yahoo Finance may be rate-limiting requests, or the strategy filters may be too restrictive."
@@ -336,7 +495,8 @@ def run_screen(strategy: dict):
         "target_profit": round(sum(x["shares"] * (x["target"] - x["entry"]) for x in selected), 2)
     }
     result = {
-        "data_status": "daily_unofficial" if candidates else "no_live_results",
+        "data_status": ("daily_unofficial" if candidates and not data_status["stale"] and not data_status["rate_limited"] else
+                        "cached_daily" if candidates else "no_live_results"),
         "as_of": datetime.now(timezone.utc).isoformat(),
         "strategy": strategy,
         "market_regime": market,
@@ -383,7 +543,23 @@ def health():
     return {"status":"ok" if database_status=="connected" else "degraded",
             "service":"atlas-rules-engine","timestamp":datetime.now(timezone.utc).isoformat(),
             "database":database_status,"ai_provider":"none",
-            "market_data_provider":"yfinance_unofficial_daily"}
+            "market_data_provider":"yfinance_unofficial_daily",
+            "market_data_cache":"persistent_database_cache",
+            "provider_cooldown_until":_provider_cooldown_until()}
+
+@app.get("/api/market-data/status")
+def market_data_status():
+    with engine.connect() as conn:
+        count = conn.execute(text("SELECT COUNT(*) FROM market_price_cache")).scalar() or 0
+        symbols = conn.execute(text("SELECT COUNT(DISTINCT ticker) FROM market_price_cache")).scalar() or 0
+        latest = conn.execute(text("SELECT MAX(price_date) FROM market_price_cache")).scalar()
+        oldest = conn.execute(text("SELECT MIN(price_date) FROM market_price_cache")).scalar()
+    cooldown = _provider_cooldown_until()
+    return {"provider":"Yahoo Finance (unofficial)", "cached_rows":int(count),
+            "cached_symbols":int(symbols), "oldest_cached_date":oldest,
+            "latest_cached_date":latest, "cooldown_active":cooldown > time.time(),
+            "cooldown_until":datetime.fromtimestamp(cooldown, timezone.utc).isoformat() if cooldown > time.time() else None,
+            "cache_storage":"DATABASE_URL (PostgreSQL on Railway recommended)"}
 
 @app.get("/api/dashboard")
 def dashboard():
@@ -469,43 +645,7 @@ def strategy_lab(payload: dict[str, Any]):
         return json.loads(json.dumps(cached["result"]))
     tickers = strategy["universe"][:100]
     symbols = list(dict.fromkeys(["SPY"] + tickers))
-    histories = {}
-    failed_batches = 0
-    for start_idx in range(0, len(symbols), 15):
-        batch = symbols[start_idx:start_idx + 15]
-        raw = None
-        for attempt in range(2):
-            try:
-                raw = yf.download(
-                    batch, period="2y", interval="1d", auto_adjust=True,
-                    group_by="ticker", progress=False, threads=False, timeout=30
-                )
-                if raw is not None and not raw.empty:
-                    break
-            except Exception:
-                raw = None
-            if attempt == 0:
-                time.sleep(4)
-        if raw is None or raw.empty:
-            failed_batches += 1
-            continue
-        for ticker in batch:
-            try:
-                if len(batch) == 1:
-                    hist = raw.copy()
-                elif hasattr(raw.columns, "nlevels") and raw.columns.nlevels > 1:
-                    if ticker not in raw.columns.get_level_values(0):
-                        continue
-                    hist = raw[ticker].dropna(how="all")
-                else:
-                    continue
-                if hist is not None and not hist.empty:
-                    histories[ticker] = hist
-            except Exception:
-                continue
-    if failed_batches and "SPY" not in histories:
-        raise HTTPException(502, "Yahoo Finance did not return the SPY benchmark history. Try again after its rate limit clears.")
-
+    histories, data_status = fetch_market_histories(symbols, period="2y", min_observations=170)
     spy = histories.get("SPY")
     if spy is None:
         raise HTTPException(502, "SPY benchmark history is unavailable; regime-aware validation cannot run.")
@@ -596,7 +736,7 @@ def strategy_lab(payload: dict[str, Any]):
         "relative_winner": better,
         "folds": fold_rows,
         "warnings": [
-            *([f"{failed_batches} historical data batch(es) were unavailable; fewer symbols may have been tested."] if failed_batches else []),
+            *data_status["warnings"],
             "This is a historical model comparison, not a forecast or proof of future edge.",
             "The simulation equal-weights selected names and holds for 21 sessions; it does not simulate intraday stop/target execution, taxes, borrow, or all real-world costs.",
             "Yahoo Finance data is unofficial and may be incomplete or rate-limited. A fold is omitted when forward data is missing."
@@ -642,33 +782,21 @@ def backtest(payload:dict[str,Any]):
     # Basic historical momentum proxy: intentionally avoids pretending this is a full stop/target trade simulator.
     tickers=strategy["universe"][:100]
     returns=[]; equity=[1.0]; warnings=[]
-    # Batch historical data to avoid one Yahoo request per ticker.
-    for start_idx in range(0, len(tickers), 15):
-        batch=tickers[start_idx:start_idx+15]
+    histories, data_status = fetch_market_histories(tickers, period="2y", min_observations=100)
+    warnings.extend(data_status["warnings"])
+    for ticker in tickers:
         try:
-            raw=yf.download(batch,period="2y",interval="1d",auto_adjust=True,
-                            group_by="ticker",progress=False,threads=False,timeout=25)
+            hist = histories.get(ticker)
+            if hist is None:
+                continue
+            closes=hist["Close"].dropna()
+            if len(closes)<100: continue
+            daily=closes.pct_change().dropna()
+            signal=(closes.pct_change(20)>0).shift(1).reindex(daily.index).fillna(False)
+            strat=daily[signal]
+            if len(strat): returns.extend(strat.tolist())
         except Exception:
             continue
-        if raw is None or raw.empty:
-            continue
-        for ticker in batch:
-            try:
-                if len(batch)==1:
-                    hist=raw.copy()
-                elif hasattr(raw.columns,"nlevels") and raw.columns.nlevels>1:
-                    if ticker not in raw.columns.get_level_values(0): continue
-                    hist=raw[ticker].dropna(how="all")
-                else:
-                    hist=raw.copy()
-                closes=hist["Close"].dropna()
-                if len(closes)<100: continue
-                daily=closes.pct_change().dropna()
-                signal=(closes.pct_change(20)>0).shift(1).reindex(daily.index).fillna(False)
-                strat=daily[signal]
-                if len(strat): returns.extend(strat.tolist())
-            except Exception:
-                continue
     if not returns:
         raise HTTPException(502,"No historical data available for this universe.")
     # Simple cross-sectional proxy statistics; not equivalent to portfolio-level execution simulation.
@@ -681,7 +809,8 @@ def backtest(payload:dict[str,Any]):
     dd=(cumulative/peak-1)*100
     return {"trades":int(len(arr)),"win_rate":round(wins,1),"average_return":round(avg,3),
             "max_drawdown":round(float(dd.min()),2),
-            "note":"Preliminary signal-day diagnostic, not a complete portfolio backtest. It does not yet model portfolio rebalancing, stop/target intraday order, slippage, or overlapping positions. Do not use it as proof of an edge."}
+            "note":"Preliminary signal-day diagnostic, not a complete portfolio backtest. It does not yet model portfolio rebalancing, stop/target intraday order, slippage, or overlapping positions. Do not use it as proof of an edge.",
+            "warnings": warnings, "data_status": "cached_or_fresh_daily"}
 
 if os.path.isdir("dist"):
     from fastapi.staticfiles import StaticFiles
