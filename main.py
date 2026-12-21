@@ -34,6 +34,62 @@ DEFAULT = {
     "universe": ["PG","XOM","JPM","TXRH","HUM","NVDA","JNJ","KO","CVX","MSFT","AAPL","AMZN","GOOGL","META","COST","WMT","LLY","ABBV","CAT","GE","HD","LOW","V","MA","BAC","GS","UNH","MRK","PEP","MCD","ORCL","CRM","ADBE","AVGO","AMD","CSCO","QCOM","TMO","NEE","COP","SLB","RTX","HON","UPS","FDX","DIS","NFLX","UBER","ABNB","PLTR","SOFI","HOOD","RKLB","IONQ"]
 }
 FACTORS = list(DEFAULT["weights"].keys())
+COMPANY_PROFILES = {
+    "PG": {"name":"Procter & Gamble", "sector":"Consumer Staples", "description":"Owns global household, personal-care and consumer brands; demand is generally tied to everyday products."},
+    "XOM": {"name":"Exxon Mobil", "sector":"Energy", "description":"Integrated energy company spanning oil and gas production, refining, chemicals and lower-carbon businesses."},
+    "JPM": {"name":"JPMorgan Chase", "sector":"Financials", "description":"Diversified financial institution with consumer banking, commercial banking, investment banking and asset management."},
+    "TXRH": {"name":"Texas Roadhouse", "sector":"Consumer Discretionary", "description":"Casual-dining restaurant operator known for steakhouse restaurants; performance is exposed to traffic, labor and food costs."},
+    "HUM": {"name":"Humana", "sector":"Healthcare", "description":"Health insurer with a large Medicare Advantage business; exposed to medical-cost trends and government reimbursement policy."},
+    "NVDA": {"name":"NVIDIA", "sector":"Technology", "description":"Designs GPUs, accelerated computing platforms and networking products used in data centers, AI and gaming."},
+    "JNJ": {"name":"Johnson & Johnson", "sector":"Healthcare", "description":"Healthcare company focused on innovative medicines and medical technology products."},
+    "KO": {"name":"Coca-Cola", "sector":"Consumer Staples", "description":"Global beverage company with a broad portfolio of sparkling soft drinks, water, sports drinks and other beverages."},
+    "CVX": {"name":"Chevron", "sector":"Energy", "description":"Integrated energy company with upstream production, refining, chemicals and energy-transition investments."},
+    "MSFT": {"name":"Microsoft", "sector":"Technology", "description":"Software, cloud infrastructure, productivity and enterprise technology provider."},
+    "AAPL": {"name":"Apple", "sector":"Technology", "description":"Consumer electronics, software and services ecosystem centered on iPhone, Mac, iPad and wearables."},
+    "AMZN": {"name":"Amazon", "sector":"Consumer Discretionary / Technology", "description":"E-commerce, logistics, cloud computing through AWS, advertising and subscription services."},
+    "GOOGL": {"name":"Alphabet", "sector":"Communication Services", "description":"Technology holding company with Google Search, YouTube, Android, advertising and Google Cloud."},
+    "META": {"name":"Meta Platforms", "sector":"Communication Services", "description":"Social and messaging platforms supported primarily by digital advertising, with significant investment in AI and reality labs."},
+    "COST": {"name":"Costco Wholesale", "sector":"Consumer Staples", "description":"Membership-based warehouse retailer focused on high-volume, low-margin merchandise and recurring membership fees."},
+    "WMT": {"name":"Walmart", "sector":"Consumer Staples", "description":"Large-scale retailer operating stores, e-commerce, grocery and membership services."},
+    "LLY": {"name":"Eli Lilly", "sector":"Healthcare", "description":"Pharmaceutical company with major diabetes, obesity and other innovative medicine franchises."},
+    "ABBV": {"name":"AbbVie", "sector":"Healthcare", "description":"Biopharmaceutical company focused on immunology, oncology, neuroscience and aesthetics medicines."},
+    "CAT": {"name":"Caterpillar", "sector":"Industrials", "description":"Manufacturer of construction, mining and industrial equipment, engines and related services."},
+    "GE": {"name":"GE Aerospace", "sector":"Industrials", "description":"Aerospace propulsion and systems business serving commercial and defense aviation markets."},
+    "HD": {"name":"Home Depot", "sector":"Consumer Discretionary", "description":"Home-improvement retailer serving do-it-yourself customers and professional contractors."},
+    "LOW": {"name":"Lowe's", "sector":"Consumer Discretionary", "description":"Home-improvement retailer focused on repair, renovation and building products."},
+    "V": {"name":"Visa", "sector":"Financials", "description":"Global payments network earning fees from electronic payment transactions; it is not a traditional lender."},
+    "MA": {"name":"Mastercard", "sector":"Financials", "description":"Global payments technology network connecting consumers, merchants, banks and payment providers."},
+    "BAC": {"name":"Bank of America", "sector":"Financials", "description":"Large U.S. bank with consumer banking, wealth management, commercial banking and capital markets businesses."},
+    "GS": {"name":"Goldman Sachs", "sector":"Financials", "description":"Investment bank and financial services firm focused on markets, investment banking, asset and wealth management."},
+    "UNH": {"name":"UnitedHealth Group", "sector":"Healthcare", "description":"Healthcare company combining health benefits through UnitedHealthcare and health services through Optum."},
+    "MRK": {"name":"Merck", "sector":"Healthcare", "description":"Pharmaceutical company with oncology, vaccines, infectious disease and animal-health businesses."},
+    "PEP": {"name":"PepsiCo", "sector":"Consumer Staples", "description":"Global food and beverage company with snack brands and beverage products."},
+    "MCD": {"name":"McDonald's", "sector":"Consumer Discretionary", "description":"Global quick-service restaurant franchisor and operator with a large franchise-led business model."},
+    "ORCL": {"name":"Oracle", "sector":"Technology", "description":"Enterprise database, software and cloud infrastructure provider."},
+    "CRM": {"name":"Salesforce", "sector":"Technology", "description":"Enterprise customer-relationship-management software and cloud platform provider."},
+    "ADBE": {"name":"Adobe", "sector":"Technology", "description":"Creative, document and digital-experience software provider with subscription-based products."},
+    "AVGO": {"name":"Broadcom", "sector":"Technology", "description":"Semiconductor and infrastructure software company serving networking, broadband, storage and enterprise markets."},
+    "AMD": {"name":"Advanced Micro Devices", "sector":"Technology", "description":"Semiconductor designer focused on CPUs, GPUs, data-center accelerators and adaptive computing."},
+    "CSCO": {"name":"Cisco", "sector":"Technology", "description":"Networking, cybersecurity, collaboration and enterprise infrastructure technology provider."},
+    "QCOM": {"name":"Qualcomm", "sector":"Technology", "description":"Wireless semiconductor and intellectual-property company with mobile, automotive and IoT exposure."},
+    "TMO": {"name":"Thermo Fisher Scientific", "sector":"Healthcare", "description":"Life-sciences tools, analytical instruments, diagnostics and laboratory services provider."},
+    "NEE": {"name":"NextEra Energy", "sector":"Utilities", "description":"Electric utility and renewable-energy developer with regulated and clean-energy businesses."},
+    "COP": {"name":"ConocoPhillips", "sector":"Energy", "description":"Independent exploration and production company focused on oil and natural gas."},
+    "SLB": {"name":"SLB", "sector":"Energy", "description":"Energy technology and services company supporting oil, gas and emerging energy projects."},
+    "RTX": {"name":"RTX", "sector":"Industrials", "description":"Aerospace and defense company spanning aircraft engines, avionics, missiles and defense systems."},
+    "HON": {"name":"Honeywell", "sector":"Industrials", "description":"Industrial technology company serving aerospace, building automation, energy and advanced materials markets."},
+    "UPS": {"name":"UPS", "sector":"Industrials", "description":"Global package delivery, logistics and supply-chain services provider."},
+    "FDX": {"name":"FedEx", "sector":"Industrials", "description":"Global transportation, express delivery and logistics company."},
+    "DIS": {"name":"Walt Disney", "sector":"Communication Services", "description":"Entertainment company spanning streaming, studios, television, sports and theme parks."},
+    "NFLX": {"name":"Netflix", "sector":"Communication Services", "description":"Global subscription streaming and entertainment production company."},
+    "UBER": {"name":"Uber Technologies", "sector":"Industrials / Technology", "description":"Mobility and delivery platform connecting consumers, drivers, couriers and merchants."},
+    "ABNB": {"name":"Airbnb", "sector":"Consumer Discretionary", "description":"Online marketplace for short-term stays and experiences."},
+    "PLTR": {"name":"Palantir", "sector":"Technology", "description":"Software company providing data integration, analytics and AI-enabled platforms to government and commercial customers."},
+    "SOFI": {"name":"SoFi Technologies", "sector":"Financials", "description":"Digital financial-services company offering lending, banking, investing and financial technology services."},
+    "HOOD": {"name":"Robinhood Markets", "sector":"Financials", "description":"Retail-focused brokerage and financial-services platform; revenue is sensitive to trading activity and rates."},
+    "RKLB": {"name":"Rocket Lab", "sector":"Industrials", "description":"Space company providing launch services and spacecraft components and systems."},
+    "IONQ": {"name":"IonQ", "sector":"Technology", "description":"Quantum-computing company developing trapped-ion quantum hardware and cloud-accessible systems."}
+}
 
 # In-process cache for completed screens; prevents repeat requests on refresh.
 _SCREEN_CACHE = {}
@@ -118,6 +174,20 @@ def init_db():
         conn.execute(text("""CREATE TABLE IF NOT EXISTS market_data_worker_lease (
             id INTEGER PRIMARY KEY, owner TEXT NOT NULL DEFAULT '', lease_until REAL NOT NULL DEFAULT 0
         )"""))
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS strategy_cash_state (
+            id INTEGER PRIMARY KEY, total_cash REAL NOT NULL, reserved_cash REAL NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        )"""))
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS strategy_cash_transactions (
+            id INTEGER PRIMARY KEY, action TEXT NOT NULL, amount REAL NOT NULL,
+            note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+            total_after REAL NOT NULL, reserved_after REAL NOT NULL
+        )"""))
+        cash_count = conn.execute(text("SELECT COUNT(*) FROM strategy_cash_state WHERE id=1")).scalar() or 0
+        if not cash_count:
+            now = datetime.now(timezone.utc).isoformat()
+            conn.execute(text("INSERT INTO strategy_cash_state(id,total_cash,reserved_cash,updated_at) VALUES (1,10000,0,:d)"), {"d": now})
+            conn.execute(text("INSERT INTO strategy_cash_transactions(id,action,amount,note,created_at,total_after,reserved_after) VALUES (1,'opening_balance',10000,'Initial strategy capital',:d,10000,0)"), {"d": now})
         count = conn.execute(text("SELECT COUNT(*) FROM strategies")).scalar()
         if not count:
             conn.execute(text("INSERT INTO strategies(version,name,config,created_at) VALUES (1,:n,:c,:d)"),
@@ -188,8 +258,57 @@ def classify_market_regime(hist):
     except Exception as exc:
         return {"regime": "unknown", "label": "Unavailable", "reason": f"Could not classify benchmark: {str(exc)[:120]}", "volatility_20d": None, "return_60d": None}
 
-def weights_for_regime(regime):
-    return dict(REGIME_WEIGHTS.get(regime, REGIME_WEIGHTS["unknown"]))
+def weights_for_regime(regime, base_weights=None):
+    if not base_weights:
+        return dict(REGIME_WEIGHTS.get(regime, REGIME_WEIGHTS["unknown"]))
+    base = {k: float(base_weights.get(k, 0)) for k in FACTORS}
+    if regime == "unknown":
+        return base
+    if regime == "bull_trend":
+        growth_share, risk_share = 70.0, 30.0
+    elif regime in ("bear_trend", "high_volatility"):
+        growth_share, risk_share = 30.0, 70.0
+    else:
+        growth_share, risk_share = 40.0, 60.0
+    growth_total = base["momentum"] + base["relative_strength"]
+    risk_total = base["risk"] + base["liquidity"]
+    if growth_total <= 0: growth_momentum = growth_relative = growth_share / 2
+    else:
+        growth_momentum = growth_share * base["momentum"] / growth_total
+        growth_relative = growth_share * base["relative_strength"] / growth_total
+    if risk_total <= 0: risk_weight = liquidity_weight = risk_share / 2
+    else:
+        risk_weight = risk_share * base["risk"] / risk_total
+        liquidity_weight = risk_share * base["liquidity"] / risk_total
+    return {"momentum":round(growth_momentum,2),"relative_strength":round(growth_relative,2),
+            "quality":0,"valuation":0,"risk":round(risk_weight,2),"liquidity":round(liquidity_weight,2)}
+
+def _candidate_research_notes(ticker, price, entry, sma20, sma50, ret20, ret60, relative, vol20, atr_pct, avgvol, factors, weights, score, max_atr_pct):
+    strengths = [
+        f"20-session return {ret20:.1f}% and 60-session return {ret60:.1f}%.",
+        f"Relative performance versus SPY over 60 sessions: {relative:+.1f} percentage points.",
+        ("Price is above its 20-day and 50-day averages." if price > sma20 > sma50 else
+         "Price is above its 50-day average but the short-term trend is mixed." if price > sma50 else
+         "Price is below at least one key trend average; wait for improvement."),
+        f"Annualized 20-session realized volatility is {vol20:.1f}%; ATR is {atr_pct:.1f}% of price.",
+        f"Average daily volume over 30 sessions is approximately {avgvol:,.0f} shares."
+    ]
+    active_factors = [(k, factors[k], weights.get(k, 0)) for k in factors if k not in ("quality", "valuation") and weights.get(k, 0) > 0]
+    strongest = sorted(active_factors, key=lambda item: item[1] * item[2], reverse=True)[:2]
+    summary = f"{ticker} qualified with a {score:.1f}/100 composite score. Largest weighted contributions: " + " and ".join(f"{k.replace('_',' ')} ({v:.0f}/100 factor score; {v*weight/100:.1f} points contributed)" for k,v,weight in strongest) + "."
+    before_buy = [
+        f"Prefer a limit near the calculated entry of ${entry:.2f}; current reference price is ${price:.2f}.",
+        "Confirm the latest daily close still supports the trend; avoid chasing a material gap above entry.",
+        f"Check that ATR/price remains within the strategy's {max_atr_pct:.1f}% limit and relative strength has not deteriorated.",
+        "Recheck SPY regime, current quote, bid-ask spread, earnings date and company news before buying.",
+        "Use a limit order and recalculate the share quantity if the entry price changes."
+    ]
+    risk_notes = [
+        "The ATR stop is a reference, not a guaranteed execution price; overnight gaps can cause larger losses.",
+        "Technical scores are not fundamental valuation or a guarantee of future performance."
+    ]
+    return summary, strengths, before_buy, risk_notes
+
 
 def score_candidate(ticker: str, hist, info: dict, strategy: dict, benchmark_return: float | None):
     closes = hist["Close"].dropna()
@@ -234,18 +353,30 @@ def score_candidate(ticker: str, hist, info: dict, strategy: dict, benchmark_ret
     # Rule-based levels: pullback reference near 20-day average, ATR stop and risk/reward target.
     entry = min(price, max(sma20, price - atr*0.35))
     stop = max(0.01, entry - atr*1.8)
-    target = entry + (entry-stop)*2.0
+    # Scale the target distance to the selected investment window while keeping
+    # the ATR-based stop anchored to current volatility. 42 sessions is baseline.
+    horizon_scale = math.sqrt(max(5, float(strategy.get("horizon_days", 42))) / 42.0)
+    target_r_multiple = max(1.0, min(4.0, 2.0 * horizon_scale))
+    target = entry + (entry-stop)*target_r_multiple
     reward_risk = (target-entry)/(entry-stop) if entry>stop else 0
-    return {
-        "ticker":ticker,"name":ticker,
+    profile = COMPANY_PROFILES.get(ticker, {"name":ticker,"sector":"Unknown","description":"Company profile is not yet available in Atlas's local reference set."})
+    result = {
+        "ticker":ticker,"name":profile["name"],"sector":profile["sector"],"company_description":profile["description"],
         "price":round(price,2),"score":round(score,1),"category":"Primary",
         "entry":round(entry,2),"stop":round(stop,2),"target":round(target,2),
         "upside_pct":round(pct_change(target,entry),2),"downside_pct":round((stop/entry-1)*100,2),
-        "reward_risk":round(reward_risk,2),"target_r_multiple":2.0,"stop_atr_multiple":1.8,"shares":0,"allocation":0.0,"planned_loss":0.0,
+        "reward_risk":round(reward_risk,2),"target_r_multiple":round(target_r_multiple,2),"stop_atr_multiple":1.8,"shares":0,"allocation":0.0,"planned_loss":0.0,
         "factors":factors,"data_as_of":str(hist.index[-1]),
         "_avg_volume":avgvol,"_atr_pct":atr_pct,"_volatility":vol20,
-        "_sector":"Unknown"
+        "_sector":profile["sector"]
     }
+    summary, why_selected, before_buy, risk_notes = _candidate_research_notes(
+        ticker, price, entry, sma20, sma50, ret20, ret60, relative, vol20, atr_pct, avgvol, factors, weights, score, strategy["max_atr_pct"]
+    )
+    result.update({"selection_summary": summary, "why_selected": why_selected, "before_buy": before_buy,
+                   "risk_notes": risk_notes, "recommended_shares": 0, "position_cost": 0.0,
+                   "share_rationale": "Calculated from portfolio risk budget and available capital after ranking."})
+    return result
 
 def _extract_ticker_history(raw, ticker):
     """Normalize the one-symbol yfinance response, including MultiIndex columns."""
@@ -604,7 +735,7 @@ def run_screen(strategy: dict):
 
     sp = histories.get("SPY")
     market = classify_market_regime(sp) if sp is not None else classify_market_regime(None)
-    effective_weights = weights_for_regime(market["regime"])
+    effective_weights = weights_for_regime(market["regime"], strategy.get("weights"))
     benchmark_stale = "SPY" in data_status["stale"]
     if sp is None:
         warnings.append("SPY benchmark history is unavailable. Market regime is unknown; recommendations are withheld until benchmark data is available.")
@@ -658,10 +789,16 @@ def run_screen(strategy: dict):
         c["shares"] = max(0, shares)
         c["allocation"] = round(c["shares"] * c["entry"], 2)
         c["planned_loss"] = round(c["shares"] * risk_per_share, 2)
+        c["recommended_shares"] = c["shares"]
+        c["position_cost"] = c["allocation"]
+        c["share_rationale"] = (f"{c['shares']} whole shares: the smaller of the per-position loss-budget limit "
+            f"(${per_position:,.2f} divided by ${risk_per_share:.2f} risk per share) and available-capital limit. "
+            f"Planned stop risk is ${c['planned_loss']:,.2f}.")
         c["category"] = "Primary"
         available -= c["allocation"]
     for c in alternates:
         c["category"] = "Alternate"
+        c["share_rationale"] = "Alternate candidate only; Atlas calculates an executable share quantity if this name is promoted to the primary allocation."
 
     summary = {
         "screened": len(tickers),
@@ -748,6 +885,43 @@ def market_data_status():
             "worker_active":bool(_MARKET_DATA_WORKER_ACTIVE),
             "cache_storage":"DATABASE_URL (PostgreSQL on Railway recommended)"}
 
+@app.get("/api/cash")
+def get_strategy_cash():
+    with engine.connect() as conn:
+        state = conn.execute(text("SELECT total_cash,reserved_cash,updated_at FROM strategy_cash_state WHERE id=1")).first()
+        rows = conn.execute(text("SELECT id,action,amount,note,created_at,total_after,reserved_after FROM strategy_cash_transactions ORDER BY id DESC LIMIT 100")).all()
+    total = float(state[0]) if state else 10000.0
+    reserved = float(state[1]) if state else 0.0
+    return {"total_cash":round(total,2),"reserved_cash":round(reserved,2),"available_cash":round(total-reserved,2),"updated_at":state[2] if state else None,
+            "transactions":[{"id":r[0],"action":r[1],"amount":r[2],"note":r[3],"created_at":r[4],"total_after":r[5],"reserved_after":r[6]} for r in rows]}
+
+@app.post("/api/cash/transaction")
+def cash_transaction(payload:dict[str,Any]):
+    action=str(payload.get("action","")).lower().strip()
+    try: amount=round(float(payload.get("amount",0)),2)
+    except (TypeError,ValueError): raise HTTPException(422,"Enter a valid amount.")
+    note=str(payload.get("note", ""))[:240]
+    if action not in {"deposit","withdrawal","reserve","release"}: raise HTTPException(422,"Action must be deposit, withdrawal, reserve, or release.")
+    if not math.isfinite(amount) or amount<=0: raise HTTPException(422,"Amount must be greater than zero.")
+    now=datetime.now(timezone.utc).isoformat()
+    with engine.begin() as conn:
+        state=conn.execute(text("SELECT total_cash,reserved_cash FROM strategy_cash_state WHERE id=1")).first()
+        total,reserved=(float(state[0]),float(state[1])) if state else (10000.0,0.0)
+        if action=="deposit": total+=amount
+        elif action=="withdrawal":
+            if amount>total-reserved+0.001: raise HTTPException(400,"Withdrawal exceeds available cash. Release reserves first if appropriate.")
+            total-=amount
+        elif action=="reserve":
+            if amount>total-reserved+0.001: raise HTTPException(400,"Reserve exceeds available cash.")
+            reserved+=amount
+        elif action=="release":
+            if amount>reserved+0.001: raise HTTPException(400,"Release exceeds reserved cash.")
+            reserved-=amount
+        conn.execute(text("UPDATE strategy_cash_state SET total_cash=:t,reserved_cash=:r,updated_at=:d WHERE id=1"),{"t":round(total,2),"r":round(reserved,2),"d":now})
+        tid=int(conn.execute(text("SELECT COALESCE(MAX(id),0)+1 FROM strategy_cash_transactions")).scalar())
+        conn.execute(text("INSERT INTO strategy_cash_transactions(id,action,amount,note,created_at,total_after,reserved_after) VALUES (:i,:a,:v,:n,:d,:t,:r)"),{"i":tid,"a":action,"v":amount,"n":note,"d":now,"t":round(total,2),"r":round(reserved,2)})
+    return get_strategy_cash()
+
 @app.get("/api/dashboard")
 def dashboard():
     version, strategy = current_strategy()
@@ -789,6 +963,14 @@ def screen(payload:dict[str,Any]):
         strategy=StrategyPayload(**payload.get("strategy",{})).model_dump()
     except Exception as e:
         raise HTTPException(422,str(e))
+    # Use cash actually available in the ledger, not the original model capital.
+    # Reserved cash is excluded from candidate position sizing.
+    with engine.connect() as conn:
+        cash_state=conn.execute(text("SELECT total_cash,reserved_cash FROM strategy_cash_state WHERE id=1")).first()
+    if cash_state:
+        strategy["capital"] = max(0.0, round(float(cash_state[0])-float(cash_state[1]),2))
+    if strategy["capital"] <= 0:
+        raise HTTPException(400,"No available cash to allocate. Add cash or release a reserve first.")
     result=run_screen(strategy)
     version,_=current_strategy()
     with engine.begin() as conn:
@@ -851,7 +1033,7 @@ def strategy_lab(payload: dict[str, Any]):
         benchmark_forward = float(spy_close.loc[forward_date] / spy_close.loc[signal_date] - 1)
         spy_hist = spy.loc[:signal_date]
         regime = classify_market_regime(spy_hist)
-        adaptive_weights = weights_for_regime(regime["regime"])
+        adaptive_weights = weights_for_regime(regime["regime"], strategy.get("weights"))
         static_picks, adaptive_picks = [], []
 
         for ticker in tickers:
@@ -960,6 +1142,80 @@ def strategy_lab_history():
         except Exception:
             continue
     return {"history": history}
+
+@app.post("/api/strategy/optimize")
+def optimize_strategy(payload: dict[str, Any]):
+    """Search a 286-profile scoring grid using rolling historical folds."""
+    try:
+        strategy = StrategyPayload(**payload.get("strategy", {})).model_dump()
+    except Exception as exc:
+        raise HTTPException(422, str(exc))
+    tickers = strategy["universe"][:60]
+    histories, data_status = fetch_market_histories(list(dict.fromkeys(["SPY"] + tickers)), period="2y", min_observations=170)
+    spy = histories.get("SPY")
+    if spy is None or len(spy["Close"].dropna()) < 170:
+        raise HTTPException(502, "Optimization needs at least 170 saved daily SPY observations. Let the market-data queue finish, then retry.")
+    spy_close = spy["Close"].dropna()
+    dates = spy_close.index
+    profiles = []
+    for momentum in range(0, 101, 10):
+        for relative in range(0, 101 - momentum, 10):
+            for risk in range(0, 101 - momentum - relative, 10):
+                profiles.append({"momentum":momentum,"relative_strength":relative,"quality":0,"valuation":0,
+                                 "risk":risk,"liquidity":100-momentum-relative-risk})
+    folds = []
+    for idx in range(126, len(dates)-21, 21):
+        signal, forward = dates[idx], dates[idx+21]
+        benchmark = pct_change(float(spy_close.loc[signal]), float(spy_close.iloc[max(0,idx-60)]))
+        rows = []
+        for ticker in tickers:
+            hist = histories.get(ticker)
+            if hist is None: continue
+            hist = hist.loc[:signal]
+            try:
+                if len(hist)<80: continue
+                base = dict(strategy); base["weights"] = profiles[0]
+                c = score_candidate(ticker,hist,{},base,benchmark)
+                if c["price"]<strategy["min_price"] or c["_avg_volume"]<strategy["min_avg_volume"] or c["_atr_pct"]>strategy["max_atr_pct"]: continue
+                close = histories[ticker]["Close"].dropna()
+                if signal in close.index and forward in close.index:
+                    rows.append((c,float(close.loc[forward]/close.loc[signal]-1)))
+            except Exception: continue
+        if rows: folds.append(rows)
+    if len(folds)<4:
+        raise HTTPException(502,"Not enough complete historical periods to optimize weights; at least four are required.")
+    results=[]
+    for weights in profiles:
+        period_returns=[]
+        for fold in folds:
+            ranked=[]
+            for c,fwd in fold:
+                score=sum(c["factors"][k]*weights[k]/100 for k in FACTORS)
+                if score>=strategy["min_score"]: ranked.append((score,fwd))
+            ranked.sort(key=lambda x:x[0],reverse=True)
+            picks=ranked[:strategy["primary_count"]]
+            if picks: period_returns.append(sum(x[1] for x in picks)/len(picks))
+        if len(period_returns)<4: continue
+        metrics=portfolio_metrics(period_returns)
+        objective=((metrics["annualized_return_pct"] or -100)-abs(metrics["max_drawdown_pct"] or 0)*0.65
+                   +((metrics["win_rate_pct"] or 0)-50)*0.10+(metrics["sharpe"] or 0)*1.5)
+        results.append({"weights":weights,"metrics":metrics,"objective_score":round(objective,3),"valid_periods":len(period_returns)})
+    if not results: raise HTTPException(502,"No scoring profile had enough valid historical periods.")
+    results.sort(key=lambda x:x["objective_score"],reverse=True)
+    best=results[0]; w=best["weights"]
+    return {"profile_name":"Atlas historical optimizer","weights":w,"objective_score":best["objective_score"],
+        "metrics":best["metrics"],"valid_periods":best["valid_periods"],"profiles_tested":len(profiles),"profiles_scored":len(results),
+        "search_method":"286 combinations in 10-percentage-point increments across momentum, relative strength, risk and liquidity; 126-session warm-up and 21-session forward windows.",
+        "explanation":[f"Momentum {w['momentum']}%: weight recent price-trend strength.",
+            f"Relative strength {w['relative_strength']}%: reward outperformance versus SPY.",
+            f"Risk {w['risk']}%: penalize realized volatility and ATR expansion.",
+            f"Liquidity {w['liquidity']}%: favor stronger trading volume.",
+            "Quality and valuation remain at 0% because Atlas has no dependable fundamentals feed."],
+        "caveats":["The best profile is selected using the same historical folds being summarized, so metrics are selection-biased, not an independent holdout.",
+            "Simulation uses daily close-to-close equal-weight returns and excludes trading costs, slippage, taxes and stop execution.",
+            "A historical winner is not proof of future edge; prefer stable results across different market conditions."],
+        "data_warnings":data_status["warnings"],"as_of":datetime.now(timezone.utc).isoformat()}
+
 
 @app.post("/api/backtest")
 def backtest(payload:dict[str,Any]):
