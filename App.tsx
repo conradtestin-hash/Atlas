@@ -140,24 +140,33 @@ function App() {
     finally { setLoading(false); }
   };
   const screen = async () => {
-    setLoading(true); setError("");
-    try {
-      const requestStrategy={...strategy,universe:tickerText.split(/[\s,;]+/).map(x=>x.trim().toUpperCase()).filter(Boolean)};
-      setStrategy(requestStrategy);
-      const tickers=[...new Set(["SPY",...requestStrategy.universe])];
-      if(tickers.length<=500){
-        const result=await requestPriceRefresh(tickers,msg=>setMessage(`Recommendations: ${msg}`));
-        if(result.timedOut)setMessage("Price refresh is continuing in the background; screening with the latest cached prices.");
-        else if(result.failed.length)setMessage(`Price refresh completed with ${result.failed.length} failed ticker(s); screening available data.`);
-      }else{
-        setMessage("Refreshing the first 500 universe symbols; remaining symbols will update through the normal market-data queue.");
-        await fetch(`${API}/api/market-data/refresh-prices`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({tickers:tickers.slice(0,500)})});
-      }
-      const r = await fetch(`${API}/api/screen`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy:requestStrategy,force_refresh:true})});
-      const d = await r.json(); if(!r.ok) throw new Error(d.detail || "Screen failed.");
-      setDashboard(d); setMessage(`Recommendations refreshed · ${d.summary.screened} symbols checked · ${d.summary.qualified} qualified. Prices use latest available daily data.`); await refreshMarketDataStatus();
-    } catch(e:any) { setError(e.message || "Screen failed."); }
-    finally { setLoading(false); }
+    if(loading||!dashboard)return;
+    const visibleCandidates=[...(dashboard.primary||[]),...(dashboard.alternates||[]),...(dashboard.speculative||[])];
+    const tickers=[...new Set(visibleCandidates.map(c=>c.ticker).filter(Boolean))];
+    if(!tickers.length){setMessage("There are no ranked opportunities to refresh yet.");return;}
+    setLoading(true);setError("");
+    try{
+      const result=await requestPriceRefresh(tickers,msg=>setMessage(`Recommendations: ${msg}`));
+      const quoteResponse=await fetch(`${API}/api/market-data/latest-prices?tickers=${encodeURIComponent(tickers.join(","))}`);
+      if(!quoteResponse.ok)throw new Error("Could not retrieve refreshed recommendation prices.");
+      const quoteData=await quoteResponse.json();
+      const prices=quoteData.prices||{};
+      const updateCandidates=(items:Candidate[])=>items.map(c=>{
+        const quote=prices[c.ticker];
+        if(!quote||!(Number(quote.price)>0))return c;
+        const price=Number(quote.price);
+        return {...c,price,data_as_of:quote.price_date||c.data_as_of,
+          upside_pct:c.target>0?(c.target/price-1)*100:c.upside_pct,
+          downside_pct:c.stop>0?(c.stop/price-1)*100:c.downside_pct};
+      });
+      setDashboard(old=>old?{...old,primary:updateCandidates(old.primary||[]),alternates:updateCandidates(old.alternates||[]),speculative:updateCandidates(old.speculative||[])}:old);
+      const refreshed=Object.keys(prices).filter(t=>Number(prices[t]?.price)>0).length;
+      setMessage(result.timedOut?`Price refresh is continuing in the background · ${refreshed}/${tickers.length} prices currently available.`:
+        result.failed.length?`Recommendation prices updated · ${refreshed}/${tickers.length} available · ${result.failed.length} download(s) failed.`:
+        `Updated prices for ${refreshed}/${tickers.length} ranked opportunities. Rankings and stock selection were not rerun.`);
+      await refreshMarketDataStatus();
+    }catch(e:any){setError(e.message||"Recommendation price refresh failed.");}
+    finally{setLoading(false);}
   };
   const saveStrategy = async () => {
     try {
@@ -251,7 +260,7 @@ function Recommendations({dashboard,loading,onRefresh,selected,onAdd}:{dashboard
   return <>
     {filterNote&&<section className="filterSummary"><div className="filterSummaryTitle"><span className="filterIcon"><Activity size={16}/></span><div><b>Candidate filtering</b><small>{dashboard?.summary.screened??0} stocks screened · {dashboard?.summary.qualified??0} qualified</small></div></div><p>{filterNote.replace(/^Candidate filtering: /,"")}</p></section>}
     {!!dashboard?.data_exclusions?.length&&<section className="dataExclusionPanel"><div className="dataExclusionHeading"><span><Database size={16}/></span><div><b>Excluded due to missing market data</b><small>{dashboard.data_exclusions.length} ticker(s) were not scored. These are data gaps, not failed investment filters.</small></div></div><div className="dataExclusionList">{dashboard.data_exclusions.slice(0,30).map(item=><div className="dataExclusionRow" key={item.ticker}><b>{item.ticker}</b><span className="dataStatusTag">{item.queue_status==="pending"||item.queue_status==="in_progress"?"Refresh queued":item.queue_status==="failed"?"Download failed":item.status==="stale_data"?"Stale history":item.status==="benchmark_unavailable"?"Benchmark unavailable":"No history"}</span><small>{item.reason}</small></div>)}</div>{dashboard.data_exclusions.length>30&&<p className="muted">Showing first 30 of {dashboard.data_exclusions.length} affected tickers.</p>}</section>}
-    <section className="panel"><div className="sectionTitle"><div><div className="eyebrow">DISCOVERY</div><h2>Ranked opportunities</h2><p>Atlas evaluates your universe and ranks candidates. Nothing enters My Strategy until you add it.</p></div><button className="secondaryButton" onClick={onRefresh} disabled={loading}><RefreshCw size={15}/> Refresh</button></div>
+    <section className="panel"><div className="sectionTitle"><div><div className="eyebrow">DISCOVERY</div><h2>Ranked opportunities</h2><p>Atlas evaluates your universe and ranks candidates. Nothing enters My Strategy until you add it.</p></div><button className="secondaryButton" onClick={onRefresh} disabled={loading}><RefreshCw size={15} className={loading?"spin":""}/> {loading?"Refreshing prices…":"Refresh Prices"}</button></div>
     {loading&&!list.length?<div className="empty">Updating market data and building recommendations…</div>:!list.length?<div className="empty"><h2>No recommendations available yet</h2><p>Atlas will display candidates here as market data becomes available. Check the data status above.</p></div>:<div className="candidateList">{list.map((c,i)=><div key={c.ticker} className="candidateWrap"><CandidateRow c={c} rank={i+1}/><div className="recommendAction"><span>{money(c.allocation||c.position_cost||0)} suggested allocation · {c.recommended_shares??c.shares??0} shares</span><button className="primaryButton small" disabled={chosen.has(c.ticker)} onClick={()=>onAdd(c)}>{chosen.has(c.ticker)?"Added to strategy":"Add to My Strategy"}</button></div></div>)}</div>}
     </section>
     {fundamentalsNote&&<div className="dataInfo"><span><Database size={15}/></span><p>{fundamentalsNote}</p></div>}

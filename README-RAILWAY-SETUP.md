@@ -71,3 +71,11 @@ The Watchlist tab includes **Auto-build your universe**, which calls `GET /api/u
 - The Recommendations **Refresh** button queues SPY plus the strategy universe, waits for the serial market-data queue to finish (up to 20 minutes), then rebuilds the ranked opportunities using the refreshed cached prices.
 - Yahoo Finance requests remain serialized with the existing 15-second spacing. Refresh completion depends on Yahoo availability and may report failed tickers.
 - Price data comes from yfinance daily bars and is the latest available daily close, not a guaranteed real-time/intraday quote. Outside market hours or when Yahoo has not published a new daily bar, the displayed price may remain unchanged.
+
+
+## Scoped on-demand refresh behavior
+
+- **My Strategy → Refresh Prices** queues only tickers currently saved in My Strategy.
+- **Recommendations → Refresh Prices** queues only tickers currently visible in the ranked opportunities lists (primary, alternates, and speculative).
+- Recommendations refresh updates the current-price, quote-date, upside, and downside fields on the existing cards. It does not screen the full universe, fetch SPY, or rerank/reselect stocks.
+- Both controls use the existing serial yfinance daily-price queue (about 15 seconds between requests). The data is latest available daily data, not guaranteed intraday/live quotes.

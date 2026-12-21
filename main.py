@@ -1187,6 +1187,25 @@ def refresh_prices_status(tickers: str):
     return {"states": states, "pending": pending, "failed": failed, "done": done,
             "complete": not pending, "request_interval_seconds": int(_MARKET_DATA_REQUEST_INTERVAL_SECONDS)}
 
+
+@app.get("/api/market-data/latest-prices")
+def latest_market_prices(tickers: str):
+    symbols = list(dict.fromkeys(t.strip().upper() for t in tickers.split(",") if t.strip()))
+    if not symbols:
+        raise HTTPException(422, "At least one ticker is required.")
+    if len(symbols) > 500:
+        raise HTTPException(422, "Latest-price lookup supports up to 500 tickers.")
+    params = {f"t{i}": t for i, t in enumerate(symbols)}
+    placeholders = ",".join(f":t{i}" for i in range(len(symbols)))
+    with engine.connect() as conn:
+        rows = conn.execute(text(
+            f"""SELECT p.ticker,p.close,p.price_date FROM market_price_cache p
+                JOIN (SELECT ticker,MAX(price_date) AS max_date FROM market_price_cache
+                      WHERE ticker IN ({placeholders}) GROUP BY ticker) latest
+                ON p.ticker=latest.ticker AND p.price_date=latest.max_date"""
+        ), params).all()
+    return {"prices": {r[0]: {"price": float(r[1]) if r[1] is not None else None, "price_date": r[2]} for r in rows}}
+
 @app.get("/api/strategy/stocks")
 def get_strategy_stocks():
     with engine.connect() as conn:
