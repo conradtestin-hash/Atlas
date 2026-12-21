@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  Activity, BarChart3, Bookmark, Check, ChevronDown, CircleAlert,
+  Activity, BarChart3, Bookmark, Check, ChevronDown, CircleAlert, LayoutDashboard,
   Database, RefreshCw, Save, ShieldCheck, SlidersHorizontal, TrendingUp
 } from 'lucide-react';
 
