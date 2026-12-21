@@ -365,33 +365,44 @@ def fetch_market_histories(tickers, period="1y", min_observations=80):
             for offset in range(0, len(needs_refresh), _MARKET_DATA_BATCH_SIZE):
                 batch = needs_refresh[offset:offset + _MARKET_DATA_BATCH_SIZE]
                 raw = None
+                batch_error = None
                 for attempt in range(3):
                     try:
                         raw = yf.download(batch, period=period, interval="1d", auto_adjust=True,
                                           group_by="ticker", progress=False, threads=False, timeout=25)
+                        # yfinance can return an empty frame and only log "Failed downloads";
+                        # it does not always raise YFRateLimitError. Treat empty responses as
+                        # provider failures rather than silently leaving cooldown inactive.
                         if raw is not None and not raw.empty:
                             break
+                        batch_error = "Yahoo Finance returned an empty response (possible rate limit)."
                     except Exception as exc:
-                        message = f"{type(exc).__name__}: {exc}"
-                        if "ratelimit" in message.lower() or "too many requests" in message.lower():
-                            rate_limited = True
-                            _set_provider_cooldown(_PROVIDER_COOLDOWN_SECONDS, message)
-                            warnings.append("Yahoo Finance rate-limited the request. Atlas saved the cooldown and will use cached history until it expires.")
-                            raw = None
+                        batch_error = f"{type(exc).__name__}: {exc}"
+                        if "ratelimit" in batch_error.lower() or "too many requests" in batch_error.lower():
                             break
-                        raw = None
-                        if attempt < 2:
-                            time.sleep((3 * (2 ** attempt)) + random.uniform(0.2, 1.0))
+                    raw = None
+                    if attempt < 2:
+                        time.sleep((5 * (2 ** attempt)) + random.uniform(0.5, 1.5))
                 if raw is None or raw.empty:
-                    if not rate_limited:
-                        warnings.append(f"Yahoo Finance did not return the {', '.join(batch)} batch; saved history will be used where available.")
-                else:
-                    for ticker in batch:
-                        hist = _extract_ticker_history(raw, ticker, len(batch))
-                        if hist is not None and not hist.empty:
-                            _save_cached_history(ticker, hist)
-                            histories[ticker] = hist
-                            downloaded += 1
+                    rate_limited = True
+                    _set_provider_cooldown(_PROVIDER_COOLDOWN_SECONDS, batch_error or "Empty Yahoo Finance response")
+                    warnings.append("Yahoo Finance returned no usable data for a batch. Atlas has activated a 30-minute provider cooldown and will use cached history where available.")
+                    break
+                batch_downloaded = 0
+                for ticker in batch:
+                    hist = _extract_ticker_history(raw, ticker, len(batch))
+                    if hist is not None and not hist.empty:
+                        _save_cached_history(ticker, hist)
+                        histories[ticker] = hist
+                        downloaded += 1
+                        batch_downloaded += 1
+                # A non-empty DataFrame can still contain no usable ticker data after
+                # Yahoo silently reports per-symbol failures.
+                if batch_downloaded == 0:
+                    rate_limited = True
+                    _set_provider_cooldown(_PROVIDER_COOLDOWN_SECONDS, "Yahoo Finance returned no usable ticker histories (possible rate limit).")
+                    warnings.append("Yahoo Finance returned a response without usable price history. Atlas has activated a 30-minute provider cooldown.")
+                    break
                 if rate_limited:
                     break
                 if offset + _MARKET_DATA_BATCH_SIZE < len(needs_refresh):
