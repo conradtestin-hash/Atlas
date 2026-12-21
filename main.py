@@ -196,6 +196,10 @@ def init_db():
             id INTEGER PRIMARY KEY, ticker TEXT NOT NULL, shares REAL NOT NULL,
             price REAL NOT NULL, total_cost REAL NOT NULL, created_at TEXT NOT NULL
         )"""))
+        try:
+            conn.execute(text("ALTER TABLE strategy_position_trades ADD COLUMN action TEXT NOT NULL DEFAULT 'purchase'"))
+        except Exception:
+            pass
         cash_count = conn.execute(text("SELECT COUNT(*) FROM strategy_cash_state WHERE id=1")).scalar() or 0
         if not cash_count:
             now = datetime.now(timezone.utc).isoformat()
@@ -1136,6 +1140,60 @@ def record_strategy_purchase(payload:dict[str,Any]):
         cash_id=int(conn.execute(text("SELECT COALESCE(MAX(id),0)+1 FROM strategy_cash_transactions")).scalar())
         conn.execute(text("INSERT INTO strategy_cash_transactions(id,action,amount,note,created_at,total_after,reserved_after) VALUES (:i,'purchase',:a,:n,:d,:t,:r)"),{"i":cash_id,"a":amount,"n":f"Purchase {shares:g} {ticker} @ ${price:.4f}","d":now,"t":round(total-amount,2),"r":reserved})
     return {"stocks":get_strategy_stocks()["stocks"],"cash":get_strategy_cash()}
+
+@app.post("/api/strategy/sale")
+def record_strategy_sale(payload:dict[str,Any]):
+    ticker=str(payload.get("ticker","")).strip().upper()
+    try:
+        shares=float(payload.get("shares",0)); price=round(float(payload.get("price",0)),4)
+    except (TypeError,ValueError): raise HTTPException(422,"Enter valid shares and sale price.")
+    if not ticker or shares<=0 or not shares.is_integer() or price<=0 or not math.isfinite(shares+price):
+        raise HTTPException(422,"Enter a valid ticker, positive whole-share quantity, and sale price.")
+    now=datetime.now(timezone.utc).isoformat(); proceeds=round(shares*price,2)
+    with engine.begin() as conn:
+        pos=conn.execute(text("SELECT shares,average_cost,first_purchase_at FROM strategy_positions WHERE ticker=:t"),{"t":ticker}).first()
+        owned=float(pos[0]) if pos else 0.0
+        if shares>owned+0.0001: raise HTTPException(400,f"You own {owned:g} shares of {ticker}; cannot sell {shares:g}.")
+        new_shares=round(owned-shares,8); avg=float(pos[1])
+        if new_shares<=0.000001: conn.execute(text("DELETE FROM strategy_positions WHERE ticker=:t"),{"t":ticker})
+        else: conn.execute(text("UPDATE strategy_positions SET shares=:s,updated_at=:d WHERE ticker=:t"),{"s":new_shares,"d":now,"t":ticker})
+        state=conn.execute(text("SELECT total_cash,reserved_cash FROM strategy_cash_state WHERE id=1")).first(); total,reserved=float(state[0]),float(state[1])
+        conn.execute(text("UPDATE strategy_cash_state SET total_cash=:t,updated_at=:d WHERE id=1"),{"t":round(total+proceeds,2),"d":now})
+        tid=int(conn.execute(text("SELECT COALESCE(MAX(id),0)+1 FROM strategy_position_trades")).scalar())
+        conn.execute(text("INSERT INTO strategy_position_trades(id,ticker,shares,price,total_cost,created_at,action) VALUES (:i,:t,:s,:p,:c,:d,'sale')"),{"i":tid,"t":ticker,"s":shares,"p":price,"c":proceeds,"d":now})
+        cid=int(conn.execute(text("SELECT COALESCE(MAX(id),0)+1 FROM strategy_cash_transactions")).scalar())
+        conn.execute(text("INSERT INTO strategy_cash_transactions(id,action,amount,note,created_at,total_after,reserved_after) VALUES (:i,'deposit',:a,:n,:d,:t,:r)"),{"i":cid,"a":proceeds,"n":f"Sale {shares:g} {ticker} @ ${price:.4f}","d":now,"t":round(total+proceeds,2),"r":reserved})
+    return {"stocks":get_strategy_stocks()["stocks"],"cash":get_strategy_cash()}
+
+@app.post("/api/strategy/purchase/{trade_id}/undo")
+def undo_strategy_purchase(trade_id:int):
+    now=datetime.now(timezone.utc).isoformat()
+    with engine.begin() as conn:
+        trade=conn.execute(text("SELECT ticker,shares,price,total_cost,action FROM strategy_position_trades WHERE id=:i"),{"i":trade_id}).first()
+        if not trade or trade[4]!="purchase": raise HTTPException(404,"Purchase record not found.")
+        ticker,qty,price,cost=trade[0],float(trade[1]),float(trade[2]),float(trade[3])
+        later_sales=conn.execute(text("SELECT COALESCE(SUM(shares),0) FROM strategy_position_trades WHERE ticker=:t AND action='sale' AND id>:i"),{"t":ticker,"i":trade_id}).scalar() or 0
+        if float(later_sales)>0: raise HTTPException(400,"This purchase has subsequent sales. Record a correcting transaction instead of deleting its history.")
+        pos=conn.execute(text("SELECT shares,average_cost,first_purchase_at FROM strategy_positions WHERE ticker=:t"),{"t":ticker}).first()
+        if not pos or float(pos[0])+0.0001<qty: raise HTTPException(400,"Purchase cannot be removed because later activity depends on it.")
+        remain=round(float(pos[0])-qty,8)
+        # Rebuild weighted average from remaining purchase records, excluding the removed trade.
+        buys=conn.execute(text("SELECT shares,price FROM strategy_position_trades WHERE ticker=:t AND action='purchase' AND id<>:i"),{"t":ticker,"i":trade_id}).all()
+        total_qty=sum(float(b[0]) for b in buys); total_cost=sum(float(b[0])*float(b[1]) for b in buys)
+        if remain<=0.000001: conn.execute(text("DELETE FROM strategy_positions WHERE ticker=:t"),{"t":ticker})
+        else: conn.execute(text("UPDATE strategy_positions SET shares=:s,average_cost=:a,updated_at=:d WHERE ticker=:t"),{"s":remain,"a":total_cost/total_qty if total_qty else float(pos[1]),"d":now,"t":ticker})
+        state=conn.execute(text("SELECT total_cash,reserved_cash FROM strategy_cash_state WHERE id=1")).first(); total,reserved=float(state[0]),float(state[1])
+        conn.execute(text("UPDATE strategy_cash_state SET total_cash=:t,updated_at=:d WHERE id=1"),{"t":round(total+cost,2),"d":now})
+        conn.execute(text("DELETE FROM strategy_position_trades WHERE id=:i"),{"i":trade_id})
+        cid=int(conn.execute(text("SELECT COALESCE(MAX(id),0)+1 FROM strategy_cash_transactions")).scalar())
+        conn.execute(text("INSERT INTO strategy_cash_transactions(id,action,amount,note,created_at,total_after,reserved_after) VALUES (:i,'deposit',:a,:n,:d,:t,:r)"),{"i":cid,"a":cost,"n":f"Undo purchase {qty:g} {ticker} @ ${price:.4f}","d":now,"t":round(total+cost,2),"r":reserved})
+    return {"stocks":get_strategy_stocks()["stocks"],"cash":get_strategy_cash()}
+
+@app.get("/api/strategy/trades/{ticker}")
+def get_strategy_trades(ticker:str):
+    with engine.connect() as conn:
+        rows=conn.execute(text("SELECT id,shares,price,total_cost,created_at,action FROM strategy_position_trades WHERE ticker=:t ORDER BY id DESC"),{"t":ticker.upper()}).all()
+    return {"trades":[{"id":int(r[0]),"shares":float(r[1]),"price":float(r[2]),"total":float(r[3]),"created_at":r[4],"action":r[5]} for r in rows]}
 
 @app.get("/api/cash")
 def get_strategy_cash():
