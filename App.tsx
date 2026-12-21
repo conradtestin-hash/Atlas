@@ -20,6 +20,7 @@ type Candidate = {
 type LabMetrics = { periods:number; total_return_pct:number|null; annualized_return_pct:number|null; max_drawdown_pct:number|null; win_rate_pct:number|null; sharpe:number|null };
 type StrategyLabResult = { method:string; static_profile:LabMetrics; adaptive_profile:LabMetrics; benchmark:LabMetrics; relative_winner:string; folds:any[]; warnings:string[]; as_of:string };
 type LabHistory = { id:number; created_at:string; strategy_name:string; adaptive_return_pct:number|null; static_return_pct:number|null; benchmark_return_pct:number|null; adaptive_drawdown_pct:number|null; periods:number|null };
+type MarketDataStatus = { cached_symbols:number; cached_rows:number; queue_pending:number; queue_completed:number; queue_failed:number; current_ticker:string|null; cooldown_active:boolean; cooldown_until:string|null; worker_active:boolean; request_interval_seconds:number; last_failure:string|null };
 type Dashboard = {
   data_status: string; as_of: string; strategy: Strategy;
   primary: Candidate[]; alternates: Candidate[]; speculative: Candidate[];
@@ -53,6 +54,8 @@ function App() {
   const [strategyLab,setStrategyLab] = useState<StrategyLabResult|null>(null);
   const [labHistory,setLabHistory] = useState<LabHistory[]>([]);
   const [error,setError] = useState("");
+  const [marketDataStatus,setMarketDataStatus] = useState<MarketDataStatus|null>(null);
+  const refreshMarketDataStatus = async () => { try { const r=await fetch(`${API}/api/market-data/status`); if(r.ok) setMarketDataStatus(await r.json()); } catch {} };
 
   const load = async () => {
     setLoading(true); setError("");
@@ -71,7 +74,7 @@ function App() {
       setStrategy(requestStrategy);
       const r = await fetch(`${API}/api/screen`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy:requestStrategy})});
       const d = await r.json(); if(!r.ok) throw new Error(d.detail || "Screen failed.");
-      setDashboard(d); setMessage(`Screen complete · ${d.summary.screened} symbols checked · ${d.summary.qualified} qualified.`);
+      setDashboard(d); setMessage(`Screen complete · ${d.summary.screened} symbols checked · ${d.summary.qualified} qualified.`); await refreshMarketDataStatus();
     } catch(e:any) { setError(e.message || "Screen failed."); }
     finally { setLoading(false); }
   };
@@ -87,7 +90,7 @@ function App() {
   const runBacktest=async()=>{setLoading(true);setError("");try{const r=await fetch(`${API}/api/backtest`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy})});const d=await r.json();if(!r.ok)throw new Error(d.detail||"Backtest failed.");setBacktest(d);}catch(e:any){setError(e.message||"Backtest failed.");}finally{setLoading(false);}};
   const getLabHistory=async()=>{try{const r=await fetch(`${API}/api/strategy-lab/history`);const d=await r.json();setLabHistory(d.history||[]);}catch{}};
   const runStrategyLab=async()=>{setLoading(true);setError("");try{const requestStrategy={...strategy,universe:tickerText.split(/[\s,;]+/).map(x=>x.trim().toUpperCase()).filter(Boolean)};setStrategy(requestStrategy);const r=await fetch(`${API}/api/strategy-lab`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy:requestStrategy})});const d=await r.json();if(!r.ok)throw new Error(d.detail||"Walk-forward validation failed.");setStrategyLab(d);await getLabHistory();}catch(e:any){setError(e.message||"Walk-forward validation failed.");}finally{setLoading(false);}};
-  useEffect(()=>{load();getVersions();getLabHistory();},[]);
+  useEffect(()=>{load();getVersions();getLabHistory();refreshMarketDataStatus();const id=window.setInterval(refreshMarketDataStatus,10000);return()=>window.clearInterval(id);},[]);
   const nav=[["Overview",LayoutDashboard],["Strategy Settings",SlidersHorizontal],["Backtesting",BarChart3],["Strategy Lab",FlaskConical],["Watchlist",Bookmark]] as const;
   const update=(key:keyof Strategy,value:any)=>{setStrategy(s=>({...s,[key]:value}));setSaved(false);};
   const updateWeight=(key:string,value:number)=>{setStrategy(s=>({...s,weights:{...s.weights,[key]:value}}));setSaved(false);};
@@ -106,6 +109,7 @@ function App() {
       <div className="content">
         <div className="pageHead"><div><div className="eyebrow">QUANTITATIVE INVESTMENT WORKSPACE</div><h1>{tab==="Overview"?"Your market dashboard":tab}</h1><p>Transparent screening, measurable risk, and updateable strategy rules.</p></div><button className="primaryButton" onClick={screen} disabled={loading}><RefreshCw size={16}/>{loading?"Working…":"Run stock screen"}</button></div>
         <div className="notice"><span><i/> {message}</span><span>Two-month default strategy</span></div>
+        <div className="notice marketQueueNotice"><span><i/> Market data · {marketDataStatus?.cached_symbols ?? 0} symbols cached · {marketDataStatus?.queue_completed ?? 0} completed · {marketDataStatus?.queue_pending ?? 0} queued{marketDataStatus?.current_ticker ? ` · Fetching ${marketDataStatus.current_ticker}` : ""}</span><span>{marketDataStatus?.cooldown_active ? `Yahoo cooldown until ${marketDataStatus.cooldown_until ? new Date(marketDataStatus.cooldown_until).toLocaleTimeString() : "later"}` : marketDataStatus?.worker_active ? `Serial sync · one ticker every ${marketDataStatus.request_interval_seconds}s` : marketDataStatus?.queue_failed ? `${marketDataStatus.queue_failed} failed` : "Queue idle"}</span></div>
         {error&&<div className="error"><CircleAlert size={16}/>{error}</div>}
         {tab==="Overview"&&<Overview dashboard={dashboard} loading={loading} onScreen={screen}/>}
         {tab==="Strategy Settings"&&<section className="panel settings">

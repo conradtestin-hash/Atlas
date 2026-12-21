@@ -4,6 +4,8 @@ import os
 import time
 import threading
 import random
+import logging
+import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Any
 
@@ -39,12 +41,14 @@ _SCREEN_CACHE_LOCK = threading.Lock()
 _SCREEN_CACHE_TTL_SECONDS = 20 * 60
 _LAB_CACHE = {}
 _LAB_CACHE_TTL_SECONDS = 6 * 60 * 60
-# Yahoo is an unofficial source. Keep requests serialized and honor a persistent
-# provider cooldown so repeated dashboard refreshes cannot amplify a rate limit.
+# Yahoo/yfinance is unofficial. Fetch exactly one symbol per request, serialize
+# all work in a persistent queue, and use a conservative request interval.
 _MARKET_DATA_LOCK = threading.Lock()
-_PROVIDER_COOLDOWN_SECONDS = 30 * 60
-_MARKET_DATA_BATCH_SIZE = 5
-_MARKET_DATA_BATCH_PAUSE_SECONDS = 2.5
+_MARKET_DATA_WORKER_LOCK = threading.Lock()
+_MARKET_DATA_WORKER_ACTIVE = False
+_MARKET_DATA_REQUEST_INTERVAL_SECONDS = 15.0
+_PROVIDER_COOLDOWN_SECONDS = 60 * 60
+_LAST_YAHOO_REQUEST_MONOTONIC = 0.0
 
 class StrategyPayload(BaseModel):
     name: str = Field(min_length=2, max_length=80)
@@ -104,6 +108,16 @@ def init_db():
         conn.execute(text("""CREATE TABLE IF NOT EXISTS market_data_provider_state (
             provider TEXT PRIMARY KEY, cooldown_until REAL NOT NULL DEFAULT 0,
             last_error TEXT, updated_at TEXT NOT NULL
+        )"""))
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS market_data_sync_queue (
+            ticker TEXT PRIMARY KEY, period TEXT NOT NULL, min_observations INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT, requested_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        )"""))
+        # A lease serializes workers across Railway replicas. Stale in-progress
+        # jobs are recovered only after the lease owner has disappeared.
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS market_data_worker_lease (
+            id INTEGER PRIMARY KEY, owner TEXT NOT NULL DEFAULT '', lease_until REAL NOT NULL DEFAULT 0
         )"""))
         count = conn.execute(text("SELECT COUNT(*) FROM strategies")).scalar()
         if not count:
@@ -234,32 +248,36 @@ def score_candidate(ticker: str, hist, info: dict, strategy: dict, benchmark_ret
         "_sector":"Unknown"
     }
 
-def _extract_ticker_history(raw, ticker, batch_size):
-    """Normalize yfinance's single- and multi-ticker response for one symbol."""
+def _extract_ticker_history(raw, ticker):
+    """Normalize the one-symbol yfinance response, including MultiIndex columns."""
     import pandas as pd
     if raw is None or raw.empty:
         return None
     try:
-        if batch_size == 1:
-            hist = raw.copy()
-        elif getattr(raw.columns, "nlevels", 1) > 1:
-            level0 = raw.columns.get_level_values(0)
-            level1 = raw.columns.get_level_values(1)
+        hist = raw.copy()
+        if getattr(hist.columns, "nlevels", 1) > 1:
+            level0 = hist.columns.get_level_values(0)
+            level1 = hist.columns.get_level_values(1)
             if ticker in level0:
-                hist = raw[ticker].copy()
+                hist = hist[ticker].copy()
             elif ticker in level1:
-                hist = raw.xs(ticker, axis=1, level=1).copy()
+                hist = hist.xs(ticker, axis=1, level=1).copy()
             else:
-                return None
-        else:
-            hist = raw.copy()
-        hist = hist.rename(columns={str(c).title(): str(c).title() for c in hist.columns})
+                # Some yfinance versions return a one-ticker MultiIndex whose
+                # first level contains field names rather than the ticker.
+                hist.columns = level0
+        hist.columns = [str(c).title() for c in hist.columns]
         needed = ["Open", "High", "Low", "Close", "Volume"]
         if not all(col in hist.columns for col in needed):
             return None
         hist = hist[needed].copy()
-        hist.index = pd.to_datetime(hist.index).tz_localize(None) if getattr(hist.index, "tz", None) else pd.to_datetime(hist.index)
+        idx = pd.to_datetime(hist.index)
+        if getattr(idx, "tz", None) is not None:
+            idx = idx.tz_localize(None)
+        hist.index = idx
         hist = hist[~hist.index.duplicated(keep="last")].sort_index()
+        for col in needed:
+            hist[col] = pd.to_numeric(hist[col], errors="coerce")
         return hist.dropna(subset=["Close"])
     except Exception:
         return None
@@ -304,7 +322,6 @@ def _save_cached_history(ticker, hist):
                 return None
         rows.append({"ticker": ticker, "day": day, "o": val("Open"), "h": val("High"),
                      "l": val("Low"), "c": val("Close"), "v": val("Volume"), "cached": now_iso})
-    # PostgreSQL and modern SQLite both support this portable conflict clause.
     with engine.begin() as conn:
         conn.execute(text("""INSERT INTO market_price_cache
             (ticker,price_date,open,high,low,close,volume,cached_at)
@@ -316,7 +333,7 @@ def _save_cached_history(ticker, hist):
 
 def _provider_cooldown_until():
     with engine.connect() as conn:
-        row = conn.execute(text("SELECT cooldown_until FROM market_data_provider_state WHERE provider='yahoo' ")).first()
+        row = conn.execute(text("SELECT cooldown_until FROM market_data_provider_state WHERE provider='yahoo'")).first()
     return float(row[0]) if row else 0.0
 
 
@@ -333,11 +350,215 @@ def _set_provider_cooldown(seconds, error):
                          {"u": until, "e": str(error)[:500], "d": now_iso})
 
 
-def fetch_market_histories(tickers, period="1y", min_observations=80):
-    """Read PostgreSQL/SQLite cache first, then make paced Yahoo requests only as needed.
+def _queue_market_data(tickers, period, min_observations):
+    """Persist refresh jobs; duplicate screen requests do not create duplicate work."""
+    now = datetime.now(timezone.utc).isoformat()
+    with engine.begin() as conn:
+        for ticker in tickers:
+            conn.execute(text("""INSERT INTO market_data_sync_queue
+                (ticker,period,min_observations,status,attempts,last_error,requested_at,updated_at)
+                VALUES (:ticker,:period,:minimum,'pending',0,NULL,:now,:now)
+                ON CONFLICT (ticker) DO UPDATE SET
+                    period=CASE WHEN market_data_sync_queue.period='2y' OR excluded.period='2y' THEN '2y' ELSE '1y' END,
+                    min_observations=CASE WHEN market_data_sync_queue.min_observations > excluded.min_observations
+                        THEN market_data_sync_queue.min_observations ELSE excluded.min_observations END,
+                    status=CASE WHEN market_data_sync_queue.status IN ('pending','in_progress')
+                        THEN market_data_sync_queue.status ELSE 'pending' END,
+                    attempts=CASE WHEN market_data_sync_queue.status IN ('pending','in_progress')
+                        THEN market_data_sync_queue.attempts ELSE 0 END,
+                    last_error=CASE WHEN market_data_sync_queue.status IN ('pending','in_progress')
+                        THEN market_data_sync_queue.last_error ELSE NULL END,
+                    requested_at=CASE WHEN market_data_sync_queue.status IN ('pending','in_progress')
+                        THEN market_data_sync_queue.requested_at ELSE excluded.requested_at END,
+                    updated_at=excluded.updated_at"""),
+                {"ticker": ticker, "period": period, "minimum": int(min_observations), "now": now})
 
-    Returns (histories, status) where status includes provider/cache warnings.
-    Cached data remains usable during a provider outage, but its age is explicit.
+
+def _claim_next_market_data_job():
+    now = datetime.now(timezone.utc).isoformat()
+    # Atomic claim prevents two worker loops from claiming the same symbol.
+    with engine.begin() as conn:
+        row = conn.execute(text("""UPDATE market_data_sync_queue
+            SET status='in_progress', updated_at=:now
+            WHERE ticker=(SELECT ticker FROM market_data_sync_queue
+                WHERE status='pending' ORDER BY CASE WHEN ticker='SPY' THEN 0 ELSE 1 END, requested_at, ticker LIMIT 1)
+              AND status='pending'
+            RETURNING ticker,period,min_observations,attempts"""), {"now": now}).first()
+    return row
+
+
+def _update_market_data_job(ticker, status, error=None, increment_attempt=False):
+    now = datetime.now(timezone.utc).isoformat()
+    with engine.begin() as conn:
+        conn.execute(text("""UPDATE market_data_sync_queue SET status=:status,
+            attempts=attempts + :inc, last_error=:error, updated_at=:now WHERE ticker=:ticker"""),
+            {"status": status, "inc": 1 if increment_attempt else 0,
+             "error": str(error)[:500] if error else None, "now": now, "ticker": ticker})
+
+
+class _YFinanceLogCapture(logging.Handler):
+    def __init__(self):
+        super().__init__(level=logging.WARNING)
+        self.messages = []
+    def emit(self, record):
+        self.messages.append(record.getMessage())
+
+
+def _is_yahoo_rate_limit(error_text):
+    value = str(error_text or "").lower()
+    return any(token in value for token in (
+        "yfratelimiterror", "rate limit", "ratelimit", "too many requests", "http 429", "status code 429"
+    ))
+
+
+def _download_one_yahoo_symbol(ticker, period):
+    """Exactly one ticker per network request; no bulk downloads or worker threads."""
+    import pandas as pd
+    cached = _load_cached_histories([ticker]).get(ticker)
+    min_needed = 170 if period == "2y" else 80
+    today = pd.Timestamp.now().normalize()
+    days_requested = 730 if period == "2y" else 365
+    coverage_cutoff = today - pd.Timedelta(days=days_requested - 10)
+    use_incremental = (cached is not None and len(cached) >= min_needed
+                       and cached.index.min().normalize() <= coverage_cutoff
+                       and (today - cached.index.max().normalize()).days <= 10)
+    kwargs = {"interval": "1d", "auto_adjust": True, "progress": False,
+              "threads": False, "timeout": 30}
+    if use_incremental:
+        kwargs["start"] = (cached.index.max().normalize() - pd.Timedelta(days=5)).strftime("%Y-%m-%d")
+        kwargs["end"] = (today + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    else:
+        kwargs["period"] = period
+    capture = _YFinanceLogCapture()
+    logger = logging.getLogger("yfinance")
+    logger.addHandler(capture)
+    try:
+        raw = yf.download(ticker, **kwargs)
+    finally:
+        logger.removeHandler(capture)
+    log_text = " | ".join(capture.messages)
+    if _is_yahoo_rate_limit(log_text):
+        raise RuntimeError(log_text or "Yahoo Finance rate limited this request")
+    hist = _extract_ticker_history(raw, ticker)
+    if hist is None or hist.empty:
+        if raw is None or getattr(raw, "empty", True):
+            raise ValueError(f"Yahoo Finance returned no rows for {ticker}; check ticker validity or provider response")
+        raise ValueError(f"Yahoo Finance response for {ticker} did not contain usable OHLCV columns")
+    if use_incremental and cached is not None:
+        hist = pd.concat([cached, hist]).sort_index()
+        hist = hist[~hist.index.duplicated(keep="last")]
+    return hist
+
+
+def _acquire_market_data_lease(owner):
+    now = time.time()
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO market_data_worker_lease(id,owner,lease_until) VALUES (1,'',0) ON CONFLICT (id) DO NOTHING"))
+        row = conn.execute(text("""UPDATE market_data_worker_lease SET owner=:owner, lease_until=:until
+            WHERE id=1 AND (lease_until < :now OR owner=:owner) RETURNING owner"""),
+            {"owner": owner, "until": now + 180, "now": now}).first()
+    if row:
+        stale_before = datetime.fromtimestamp(now - 180, timezone.utc).isoformat()
+        with engine.begin() as conn:
+            conn.execute(text("""UPDATE market_data_sync_queue SET status='pending', updated_at=:now
+                WHERE status='in_progress' AND updated_at < :stale"""),
+                {"now": datetime.now(timezone.utc).isoformat(), "stale": stale_before})
+    return bool(row)
+
+
+def _renew_market_data_lease(owner):
+    now = time.time()
+    with engine.begin() as conn:
+        row = conn.execute(text("""UPDATE market_data_worker_lease SET lease_until=:until
+            WHERE id=1 AND owner=:owner RETURNING owner"""),
+            {"until": now + 180, "owner": owner}).first()
+    return bool(row)
+
+
+def _release_market_data_lease(owner):
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE market_data_worker_lease SET owner='', lease_until=0 WHERE id=1 AND owner=:owner"),
+                     {"owner": owner})
+
+
+def _market_data_worker():
+    global _MARKET_DATA_WORKER_ACTIVE, _LAST_YAHOO_REQUEST_MONOTONIC
+    owner = uuid.uuid4().hex
+    acquired = False
+    try:
+        acquired = _acquire_market_data_lease(owner)
+        if not acquired:
+            return
+        while True:
+            if not _renew_market_data_lease(owner):
+                break
+            job = _claim_next_market_data_job()
+            if not job:
+                break
+            ticker, period, min_observations, attempts = job
+            cooldown = _provider_cooldown_until()
+            if cooldown > time.time():
+                _update_market_data_job(ticker, "pending", "Waiting for Yahoo Finance cooldown")
+                # Leave the job durable in PostgreSQL and let a later screen restart the worker.
+                break
+            wait_for = _MARKET_DATA_REQUEST_INTERVAL_SECONDS - (time.monotonic() - _LAST_YAHOO_REQUEST_MONOTONIC)
+            if _LAST_YAHOO_REQUEST_MONOTONIC and wait_for > 0:
+                time.sleep(wait_for)
+            _LAST_YAHOO_REQUEST_MONOTONIC = time.monotonic()
+            try:
+                history = _download_one_yahoo_symbol(ticker, period)
+                if len(history) < int(min_observations):
+                    _save_cached_history(ticker, history)
+                    _update_market_data_job(ticker, "failed", f"Only {len(history)} daily rows; {min_observations} required")
+                else:
+                    _save_cached_history(ticker, history)
+                    _update_market_data_job(ticker, "done")
+                    # Any previous empty/partial screen is now obsolete.
+                    with _SCREEN_CACHE_LOCK:
+                        _SCREEN_CACHE.clear()
+                    _LAB_CACHE.clear()
+            except Exception as exc:
+                message = f"{type(exc).__name__}: {exc}"
+                if _is_yahoo_rate_limit(message):
+                    _set_provider_cooldown(_PROVIDER_COOLDOWN_SECONDS, message)
+                    _update_market_data_job(ticker, "pending", message, increment_attempt=True)
+                    # Stop immediately. Do not test another ticker while Yahoo is blocking us.
+                    break
+                next_attempt = int(attempts or 0) + 1
+                if next_attempt < 3:
+                    _update_market_data_job(ticker, "pending", message, increment_attempt=True)
+                    time.sleep(20 * (2 ** int(attempts or 0)))
+                else:
+                    _update_market_data_job(ticker, "failed", message, increment_attempt=True)
+    finally:
+        if acquired:
+            _release_market_data_lease(owner)
+        with _MARKET_DATA_WORKER_LOCK:
+            _MARKET_DATA_WORKER_ACTIVE = False
+        # If a request arrived as the worker was exiting, pick it up after releasing the lease.
+        if acquired:
+            with engine.connect() as conn:
+                pending = conn.execute(text("SELECT COUNT(*) FROM market_data_sync_queue WHERE status='pending'")).scalar() or 0
+            if pending and _provider_cooldown_until() <= time.time():
+                _start_market_data_worker()
+
+
+def _start_market_data_worker():
+    global _MARKET_DATA_WORKER_ACTIVE
+    with _MARKET_DATA_WORKER_LOCK:
+        if _MARKET_DATA_WORKER_ACTIVE:
+            return
+        _MARKET_DATA_WORKER_ACTIVE = True
+        thread = threading.Thread(target=_market_data_worker, name="atlas-yfinance-serial-worker", daemon=True)
+        thread.start()
+
+
+def fetch_market_histories(tickers, period="1y", min_observations=80):
+    """Return cached history immediately and queue stale/missing symbols one at a time.
+
+    A background worker downloads one ticker per yfinance request, at most one
+    request every 15 seconds. The queue is persisted in PostgreSQL/SQLite so a
+    process restart does not lose the remaining universe.
     """
     import pandas as pd
     symbols = list(dict.fromkeys(str(x).upper() for x in tickers if x))
@@ -353,76 +574,40 @@ def fetch_market_histories(tickers, period="1y", min_observations=80):
         elif (today - pd.Timestamp(hist.index.max()).normalize()).days > 4:
             needs_refresh.append(ticker)
 
-    warnings = []
-    downloaded = 0
-    rate_limited = False
-    with _MARKET_DATA_LOCK:
-        cooldown = _provider_cooldown_until()
-        if needs_refresh and cooldown > time.time():
-            wait_mins = max(1, int((cooldown - time.time()) / 60))
-            warnings.append(f"Yahoo Finance is in a {wait_mins}-minute cooldown after rate limiting. Using saved price history where available.")
-        else:
-            for offset in range(0, len(needs_refresh), _MARKET_DATA_BATCH_SIZE):
-                batch = needs_refresh[offset:offset + _MARKET_DATA_BATCH_SIZE]
-                raw = None
-                batch_error = None
-                for attempt in range(3):
-                    try:
-                        raw = yf.download(batch, period=period, interval="1d", auto_adjust=True,
-                                          group_by="ticker", progress=False, threads=False, timeout=25)
-                        # yfinance can return an empty frame and only log "Failed downloads";
-                        # it does not always raise YFRateLimitError. Treat empty responses as
-                        # provider failures rather than silently leaving cooldown inactive.
-                        if raw is not None and not raw.empty:
-                            break
-                        batch_error = "Yahoo Finance returned an empty response (possible rate limit)."
-                    except Exception as exc:
-                        batch_error = f"{type(exc).__name__}: {exc}"
-                        if "ratelimit" in batch_error.lower() or "too many requests" in batch_error.lower():
-                            break
-                    raw = None
-                    if attempt < 2:
-                        time.sleep((5 * (2 ** attempt)) + random.uniform(0.5, 1.5))
-                if raw is None or raw.empty:
-                    rate_limited = True
-                    _set_provider_cooldown(_PROVIDER_COOLDOWN_SECONDS, batch_error or "Empty Yahoo Finance response")
-                    warnings.append("Yahoo Finance returned no usable data for a batch. Atlas has activated a 30-minute provider cooldown and will use cached history where available.")
-                    break
-                batch_downloaded = 0
-                for ticker in batch:
-                    hist = _extract_ticker_history(raw, ticker, len(batch))
-                    if hist is not None and not hist.empty:
-                        _save_cached_history(ticker, hist)
-                        histories[ticker] = hist
-                        downloaded += 1
-                        batch_downloaded += 1
-                # A non-empty DataFrame can still contain no usable ticker data after
-                # Yahoo silently reports per-symbol failures.
-                if batch_downloaded == 0:
-                    rate_limited = True
-                    _set_provider_cooldown(_PROVIDER_COOLDOWN_SECONDS, "Yahoo Finance returned no usable ticker histories (possible rate limit).")
-                    warnings.append("Yahoo Finance returned a response without usable price history. Atlas has activated a 30-minute provider cooldown.")
-                    break
-                if rate_limited:
-                    break
-                if offset + _MARKET_DATA_BATCH_SIZE < len(needs_refresh):
-                    time.sleep(_MARKET_DATA_BATCH_PAUSE_SECONDS + random.uniform(0.0, 1.0))
+    if needs_refresh:
+        _queue_market_data(needs_refresh, period, min_observations)
+        if _provider_cooldown_until() <= time.time():
+            _start_market_data_worker()
 
     missing = [ticker for ticker in symbols if ticker not in histories or len(histories[ticker]) < min_observations]
     stale = [ticker for ticker in symbols if ticker in histories and (today - pd.Timestamp(histories[ticker].index.max()).normalize()).days > 4]
+    warnings = []
+    if needs_refresh:
+        warnings.append(f"Queued {len(needs_refresh)} symbol(s) for one-at-a-time Yahoo Finance refresh. Requests are spaced {int(_MARKET_DATA_REQUEST_INTERVAL_SECONDS)} seconds apart; screening will use saved history while the queue fills.")
+    cooldown = _provider_cooldown_until()
+    if cooldown > time.time():
+        wait_mins = max(1, int((cooldown - time.time()) / 60))
+        warnings.append(f"Yahoo Finance is in a {wait_mins}-minute cooldown after rate limiting. No new requests will be sent until it expires.")
     if missing:
         warnings.append(f"Price history unavailable or too short for {len(missing)} symbol(s): {', '.join(missing[:12])}{'…' if len(missing)>12 else ''}.")
     if stale:
         warnings.append(f"Cached prices for {len(stale)} symbol(s) are more than four calendar days old; treat signals as stale.")
-    if downloaded:
-        warnings.append(f"Updated saved daily price history for {downloaded} symbol(s).")
-    status = {"downloaded": downloaded, "cached": len(histories), "missing": missing,
-              "stale": stale, "rate_limited": rate_limited or _provider_cooldown_until() > time.time(),
+    with engine.connect() as conn:
+        pending = conn.execute(text("SELECT COUNT(*) FROM market_data_sync_queue WHERE status='pending'")).scalar() or 0
+        failed = conn.execute(text("SELECT COUNT(*) FROM market_data_sync_queue WHERE status='failed'")).scalar() or 0
+    status = {"downloaded": 0, "cached": len(histories), "missing": missing, "stale": stale,
+              "rate_limited": cooldown > time.time(), "queued": int(pending), "failed": int(failed),
               "warnings": warnings}
     return histories, status
 
-
 def run_screen(strategy: dict):
+    # A user pressing Run Screen also wakes durable pending work, even if a
+    # previously computed screen is still within its short result-cache window.
+    if _provider_cooldown_until() <= time.time():
+        with engine.connect() as conn:
+            pending_jobs = conn.execute(text("SELECT COUNT(*) FROM market_data_sync_queue WHERE status='pending'")).scalar() or 0
+        if pending_jobs:
+            _start_market_data_worker()
     cache_key = json.dumps(strategy, sort_keys=True)
     now = time.time()
     with _SCREEN_CACHE_LOCK:
@@ -565,11 +750,21 @@ def market_data_status():
         symbols = conn.execute(text("SELECT COUNT(DISTINCT ticker) FROM market_price_cache")).scalar() or 0
         latest = conn.execute(text("SELECT MAX(price_date) FROM market_price_cache")).scalar()
         oldest = conn.execute(text("SELECT MIN(price_date) FROM market_price_cache")).scalar()
+        pending = conn.execute(text("SELECT COUNT(*) FROM market_data_sync_queue WHERE status='pending'")).scalar() or 0
+        active = conn.execute(text("SELECT ticker FROM market_data_sync_queue WHERE status='in_progress' ORDER BY updated_at DESC LIMIT 1")).first()
+        completed = conn.execute(text("SELECT COUNT(*) FROM market_data_sync_queue WHERE status='done'")).scalar() or 0
+        failed = conn.execute(text("SELECT COUNT(*) FROM market_data_sync_queue WHERE status='failed'")).scalar() or 0
+        last_error = conn.execute(text("SELECT last_error FROM market_data_sync_queue WHERE status='failed' AND last_error IS NOT NULL ORDER BY updated_at DESC LIMIT 1")).first()
     cooldown = _provider_cooldown_until()
-    return {"provider":"Yahoo Finance (unofficial)", "cached_rows":int(count),
+    return {"provider":"Yahoo Finance via yfinance (one ticker per request)", "cached_rows":int(count),
             "cached_symbols":int(symbols), "oldest_cached_date":oldest,
             "latest_cached_date":latest, "cooldown_active":cooldown > time.time(),
             "cooldown_until":datetime.fromtimestamp(cooldown, timezone.utc).isoformat() if cooldown > time.time() else None,
+            "sync_mode":"serial_background_queue", "request_interval_seconds":int(_MARKET_DATA_REQUEST_INTERVAL_SECONDS),
+            "queue_pending":int(pending), "current_ticker":active[0] if active else None,
+            "queue_completed":int(completed), "queue_failed":int(failed),
+            "last_failure":last_error[0] if last_error else None,
+            "worker_active":bool(_MARKET_DATA_WORKER_ACTIVE),
             "cache_storage":"DATABASE_URL (PostgreSQL on Railway recommended)"}
 
 @app.get("/api/dashboard")

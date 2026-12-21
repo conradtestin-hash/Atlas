@@ -39,15 +39,19 @@ With the included Dockerfile, Railway builds the frontend and installs the Pytho
 - Treat recommendations as research candidates only. The starter factor weights and rule-based entry/stop/target formulas are initial hypotheses and need rigorous historical testing before use with real money.
 
 
-### Market-data request reduction
-- Loading or refreshing the dashboard no longer starts a Yahoo Finance download. Use **Run stock screen** to request market data.
-- Daily OHLCV price history is cached persistently in the configured database (`market_price_cache`), shared across Railway replicas when PostgreSQL is used. Cached history is reused by the screener, Strategy Lab, and backtester.
-- The provider request layer serializes downloads, requests at most five symbols per batch, pauses between batches, and uses bounded exponential retries for transient errors.
-- When Yahoo Finance returns a rate-limit response, Atlas records a 30-minute provider cooldown in the database and stops retrying during that window. It uses saved history where available rather than repeatedly calling Yahoo.
-- Price data more than four calendar days old is marked stale. The stock screener withholds recommendations when the SPY benchmark is stale or unavailable and excludes stale individual symbols.
-- `/api/market-data/status` reports cache coverage, the latest/oldest cached dates, and whether the provider cooldown is active.
-- Per-symbol `Ticker.get_info()` requests remain disabled; quality and valuation factors use neutral scores until a separate fundamentals data source is configured.
-- Yahoo Finance remains unofficial and can still rate-limit or return incomplete data. Persistent caching reduces repeat requests but does not guarantee uninterrupted fresh data.
+### Market-data pipeline: yfinance serial queue
+- Atlas continues to use Python `yfinance` / Yahoo Finance. No paid provider, API key, or new external market-data service is required.
+- All market history requests are made for **one ticker at a time**. Bulk `yf.download([...])` calls and yfinance internal threading are disabled.
+- A persistent `market_data_sync_queue` table stores pending work. A database-backed worker lease serializes the queue across Railway replicas. The worker claims one ticker, downloads its daily OHLCV history, validates it, and saves it into `market_price_cache` before moving to the next ticker.
+- Requests are spaced at least 15 seconds apart. A first-time refresh of 55–56 tickers can take roughly 14 minutes, and longer if Yahoo is slow or temporarily blocks the Railway IP. This is deliberate: reliability is prioritized over speed.
+- If a ticker already has enough saved history, Atlas requests only a small incremental date range around the latest cached day rather than redownloading a full year. If history is missing or insufficient, it requests the configured 1-year or 2-year range.
+- The queue survives application restarts in PostgreSQL/SQLite. Jobs left `in_progress` by a crashed worker are recovered after the 3-minute worker lease expires. A subsequent stock screen or Strategy Lab run wakes the worker if jobs remain.
+- On a detected Yahoo rate limit, Atlas stops immediately, records a persistent 60-minute cooldown, and leaves the current ticker queued. It does not continue testing other tickers while blocked.
+- The `/api/market-data/status` endpoint reports cache coverage, queue depth, current ticker, completed/failed jobs, last failure, and cooldown. The dashboard displays this progress and refreshes the status every 10 seconds.
+- Each successful cache update invalidates prior screen and Strategy Lab result caches so the next run can use newly saved data.
+- The screen request returns quickly using whatever validated history is already saved. It does not wait for the entire universe to download. Run the screen again after the queue has filled to calculate recommendations from the newly cached data.
+- The provider is unofficial and Yahoo can still block Railway's IP regardless of request pacing. A 15-second interval is a conservative throttle, not a guarantee or a published Yahoo rate limit. Do not repeatedly press Run stock screen to accelerate downloads.
+- Quality and valuation factors remain neutral until a reliable fundamentals source is available. No per-ticker `.info` requests are made.
 
 
 ### Atlas default scoring profile and target levels
@@ -55,7 +59,7 @@ With the included Dockerfile, Railway builds the frontend and installs the Pytho
 - In Strategy Settings, **Apply auto weights** applies this profile to the current draft. Save a new strategy version to persist it. Existing saved strategies are not silently overwritten.
 - Each qualifying ticker receives a proposed pullback entry reference, a stop at 1.8 times 14-day average true range below entry, and a target at 2 times the entry-to-stop distance. ATR uses true range including overnight gaps.
 - These are rule-based research levels, not orders or guaranteed fills. A ticker must be included in the universe and the user must run the stock screen to calculate levels.
-- Backtest history is downloaded in batches to reduce per-ticker requests. The current backtest remains a preliminary momentum diagnostic, not a validated portfolio-level simulation. Do not treat it as evidence of expected future returns.
+- Backtest history uses the same persistent one-ticker-at-a-time queue as screening and Strategy Lab. The current backtest remains a preliminary momentum diagnostic, not a validated portfolio-level simulation. Do not treat it as evidence of expected future returns.
 - The recommended weights are a transparent starting profile, not empirically optimized or guaranteed to maximize returns. Proper optimization requires walk-forward/out-of-sample testing, realistic fees/slippage, and protection against overfitting.
 
 
