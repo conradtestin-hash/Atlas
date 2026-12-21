@@ -882,70 +882,114 @@ def empty_dashboard(strategy: dict):
 
 @app.get("/api/universe/discover")
 def discover_universe(limit: int = 150):
-    """Discover liquid U.S. common-stock candidates from Nasdaq's public screener.
-    This is a free public endpoint; candidates still require Atlas quantitative screening.
+    """Discover liquid U.S. stock candidates from free public screeners.
+
+    Nasdaq is primary; Yahoo Finance's public predefined screener is a
+    no-key fallback. Atlas's quantitative screen remains the qualification step.
     """
     limit = max(25, min(int(limit), 300))
-    url = "https://api.nasdaq.com/api/screener/stocks?" + urllib.parse.urlencode({
+
+    def number(value):
+        if value is None:
+            return 0.0
+        if isinstance(value, dict):
+            value = value.get("raw", value.get("fmt", 0))
+        raw = str(value).replace("$", "").replace(",", "").replace("%", "").strip()
+        multiplier = 1.0
+        if raw.endswith(("T", "B", "M", "K")):
+            multiplier = {"T": 1e12, "B": 1e9, "M": 1e6, "K": 1e3}[raw[-1]]
+            raw = raw[:-1]
+        try:
+            return float(raw) * multiplier
+        except (TypeError, ValueError):
+            return 0.0
+
+    excluded_terms = (" ETF", " ETN", "WARRANT", "RIGHTS", "PREFERRED", "DEPOSITARY", "UNIT", "INCOME FUND", "MUTUAL FUND")
+
+    def normalize(rows, source):
+        found = {}
+        for row in rows:
+            ticker = str(row.get("symbol") or "").strip().upper()
+            name = str(row.get("name") or row.get("shortName") or row.get("longName") or "").strip()
+            if not ticker or len(ticker) > 6 or any(ch not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ.-" for ch in ticker):
+                continue
+            if any(term in name.upper() for term in excluded_terms):
+                continue
+            price = number(row.get("lastsale") or row.get("regularMarketPrice") or row.get("postMarketPrice"))
+            volume = number(row.get("volume") or row.get("regularMarketVolume") or row.get("averageDailyVolume3Month"))
+            market_cap = number(row.get("marketCap"))
+            exchange = str(row.get("exchange") or row.get("fullExchangeName") or "").strip()
+            if price < 5 or volume < 250000 or market_cap < 300000000:
+                continue
+            if exchange and not any(x in exchange.upper() for x in ("NASDAQ", "NYSE", "AMEX", "NEW YORK", "NMS", "NGM", "NCM")):
+                continue
+            found[ticker] = {
+                "ticker": ticker, "name": name or ticker, "price": round(price, 2),
+                "volume": int(volume), "market_cap": round(market_cap),
+                "dollar_volume": round(price * volume),
+                "sector": str(row.get("sector") or "Not supplied"),
+                "industry": str(row.get("industry") or "Not supplied"),
+                "exchange": exchange or "U.S. listed", "source": source,
+                "screen_reason": "Meets initial price, market-cap and trading-volume thresholds; pending Atlas technical/risk screening."
+            }
+        return list(found.values())
+
+    errors, candidates, source = [], [], ""
+    nasdaq_url = "https://api.nasdaq.com/api/screener/stocks?" + urllib.parse.urlencode({
         "tableonly": "true", "limit": "5000", "offset": "0",
         "exchange": "nasdaq,nyse,amex", "marketcap": "all", "volume": "all"
     })
-    request = urllib.request.Request(url, headers={
+    req = urllib.request.Request(nasdaq_url, headers={
         "User-Agent": "Mozilla/5.0 (compatible; AtlasUniverseResearch/1.0)",
         "Accept": "application/json, text/plain, */*",
         "Origin": "https://www.nasdaq.com", "Referer": "https://www.nasdaq.com/"
     })
     try:
-        with urllib.request.urlopen(request, timeout=20) as response:
+        with urllib.request.urlopen(req, timeout=15) as response:
             payload = json.loads(response.read().decode("utf-8"))
         rows = ((payload.get("data") or {}).get("table") or {}).get("rows") or []
         if not rows:
-            raise ValueError("The public screener returned no stock rows.")
+            raise ValueError("Nasdaq returned no stock rows")
+        candidates = normalize(rows, "Nasdaq public stock screener")
+        source = "Nasdaq public stock screener"
     except Exception as exc:
-        raise HTTPException(502, f"Free stock-universe source is temporarily unavailable: {exc}")
+        errors.append("Nasdaq: " + str(exc)[:180])
 
-    def number(value):
-        if value is None: return 0.0
-        raw = str(value).replace("$", "").replace(",", "").replace("%", "").strip()
-        multiplier = 1.0
-        if raw.endswith(("T", "B", "M", "K")):
-            multiplier = {"T":1e12,"B":1e9,"M":1e6,"K":1e3}[raw[-1]]
-            raw = raw[:-1]
-        try: return float(raw) * multiplier
-        except (TypeError, ValueError): return 0.0
+    if not candidates:
+        yahoo_rows, yahoo_errors = [], []
+        for screen_id in ("most_actives", "day_gainers", "growth_technology_stocks", "undervalued_growth_stocks", "small_cap_gainers"):
+            yahoo_url = "https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved?" + urllib.parse.urlencode({
+                "formatted": "false", "lang": "en-US", "region": "US", "scrIds": screen_id, "count": "250", "start": "0"
+            })
+            yahoo_req = urllib.request.Request(yahoo_url, headers={
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+                "Accept": "application/json"
+            })
+            try:
+                with urllib.request.urlopen(yahoo_req, timeout=12) as response:
+                    data = json.loads(response.read().decode("utf-8"))
+                results = ((data.get("finance") or {}).get("result") or [])
+                if results:
+                    yahoo_rows.extend(results[0].get("quotes") or [])
+            except Exception as exc:
+                yahoo_errors.append(screen_id + ": " + str(exc)[:100])
+        if yahoo_rows:
+            candidates = normalize(yahoo_rows, "Yahoo Finance public screener")
+            source = "Yahoo Finance public screener (fallback)"
+        if not candidates:
+            errors.extend(yahoo_errors[:3])
 
-    excluded_terms = (" ETF", " ETN", "WARRANT", "RIGHTS", "PREFERRED", "DEPOSITARY", "UNIT")
-    candidates = []
-    for row in rows:
-        ticker = str(row.get("symbol") or "").strip().upper()
-        name = str(row.get("name") or "").strip()
-        price = number(row.get("lastsale"))
-        volume = number(row.get("volume"))
-        market_cap = number(row.get("marketCap"))
-        exchange = str(row.get("exchange") or "").strip()
-        if not ticker or len(ticker) > 6 or any(ch not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ.-" for ch in ticker): continue
-        if any(term in name.upper() for term in excluded_terms): continue
-        if price < 5 or volume < 250000 or market_cap < 300000000: continue
-        if exchange and exchange.upper() not in {"NASDAQ", "NYSE", "AMEX"}: continue
-        dollar_volume = price * volume
-        candidates.append({
-            "ticker": ticker, "name": name, "price": round(price, 2),
-            "volume": int(volume), "market_cap": round(market_cap),
-            "dollar_volume": round(dollar_volume),
-            "sector": str(row.get("sector") or "Not supplied"),
-            "industry": str(row.get("industry") or "Not supplied"),
-            "exchange": exchange or "U.S. listed",
-            "source": "Nasdaq public stock screener",
-            "screen_reason": "Meets initial price, market-cap and trading-volume thresholds; pending Atlas technical/risk screening."
-        })
+    if not candidates:
+        detail = "; ".join(errors) or "Both public screeners returned no qualifying candidates"
+        raise HTTPException(502, f"Free universe discovery sources are temporarily unavailable. {detail}. Try again later; no candidate data was fabricated.")
+
     candidates.sort(key=lambda item: item["dollar_volume"], reverse=True)
     return {
-        "source": "Nasdaq public stock screener",
-        "as_of": datetime.now(timezone.utc).isoformat(),
-        "criteria": {"listing": "Nasdaq, NYSE or AMEX", "minimum_price": 5, "minimum_market_cap": 300000000, "minimum_daily_volume": 250000},
-        "count": min(len(candidates), limit),
-        "total_qualified": len(candidates),
-        "candidates": candidates[:limit],
+        "source": source, "as_of": datetime.now(timezone.utc).isoformat(),
+        "criteria": {"listing": "U.S. listed", "minimum_price": 5, "minimum_market_cap": 300000000, "minimum_daily_volume": 250000},
+        "count": min(len(candidates), limit), "total_qualified": len(candidates), "candidates": candidates[:limit],
+        "fallback_used": source.startswith("Yahoo"),
+        "source_note": "Yahoo Finance public predefined screens are a fallback and may return a narrower candidate pool than Nasdaq.",
         "disclaimer": "This is a preliminary liquidity/universe screen, not a buy recommendation. Atlas's momentum, relative-strength, volatility and risk filters must still be run before a stock can qualify."
     }
 
