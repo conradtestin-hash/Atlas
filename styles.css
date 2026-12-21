@@ -265,3 +265,88 @@ body {
 
 /* Strategy workspace: settings, backtesting and strategy lab live under one tab. */
 .strategySubnav{display:flex;gap:7px;margin:0 0 16px;padding:5px;border:1px solid #202d3a;background:#0c151f;border-radius:9px;width:max-content;max-width:100%}.strategySubnav button{border:0;border-radius:7px;padding:10px 15px;background:transparent;color:#91a2b4;font-size:10px;font-weight:700;cursor:pointer}.strategySubnav button.active{background:#1b3034;color:#67d5b1;box-shadow:inset 0 0 0 1px #285144}@media(max-width:600px){.strategySubnav{width:100%;display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}.strategySubnav button{padding:10px 5px;font-size:9px}}
+
+/* Final responsive polish: consistent control sizing and balanced mobile navigation */
+.primaryButton,
+.secondaryButton,
+.strategySubnav button {
+  min-height: 46px;
+  padding: 12px 17px;
+  font-size: 12px;
+  line-height: 1.2;
+}
+.primaryButton.small,
+.secondaryButton.small {
+  min-height: 42px;
+  padding: 10px 14px;
+  font-size: 11px;
+}
+.iconButton {
+  width: 44px;
+  height: 44px;
+}
+.strategySubnav {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding: 6px;
+}
+.strategySubnav button {
+  white-space: nowrap;
+  padding: 12px 10px;
+}
+
+@media (max-width: 600px) {
+  .sidebar {
+    height: calc(76px + env(safe-area-inset-bottom));
+    min-height: 76px;
+    padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+  }
+  .sidebar nav {
+    width: 100%;
+    height: 64px;
+    grid-template-columns: repeat(5, minmax(0, 1fr)) !important;
+    gap: 4px;
+    justify-items: stretch;
+    align-items: stretch;
+  }
+  .navItem,
+  .navItem.active,
+  .navItem:not(.active) {
+    width: 100%;
+    min-width: 0;
+    height: 62px;
+    min-height: 62px;
+    margin: 0;
+    padding: 6px 2px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    font-size: 10px !important;
+    line-height: 1.1;
+    text-align: center;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .navItem svg { width: 19px; height: 19px; }
+  .main { padding-bottom: calc(92px + env(safe-area-inset-bottom)); }
+  .primaryButton,
+  .secondaryButton,
+  .strategySubnav button {
+    min-height: 46px;
+    font-size: 12px;
+  }
+  .primaryButton.small,
+  .secondaryButton.small {
+    min-height: 44px;
+    padding: 11px 13px;
+    font-size: 11px;
+  }
+  .strategySubnav { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
+  .strategySubnav button { padding: 11px 4px; font-size: 10px; }
+  .settingsActions button { min-height: 48px; }
+  .recommendAction button { min-height: 46px; }
+}
