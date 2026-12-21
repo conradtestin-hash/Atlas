@@ -373,3 +373,7 @@ body {
 .dataStatusTag{justify-self:end;padding:3px 6px;border-radius:5px;background:#332d22;color:#e8bd73;font-size:8px;font-weight:750}
 .dataExclusionRow>small{grid-column:1/-1;color:#9ba8ad;font-size:9px;line-height:1.4}
 @media(max-width:600px){.dataExclusionList{grid-template-columns:1fr}.dataExclusionPanel{padding:12px}}
+
+/* Keep target upside and stop downside beside the live/current price on every screen size. */
+.priceAndOutcomes{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin-top:5px}.priceAndOutcomes .pricePill{margin-top:0}.priceOutcomes{display:flex;gap:6px;align-items:stretch}.priceOutcome{min-width:86px;padding:7px 9px;border:1px solid #263b3a;border-radius:8px;background:#101c25}.priceOutcome span{display:block;font-size:7px;letter-spacing:.55px;font-weight:800;color:#8b9bab;white-space:nowrap}.priceOutcome b{display:block;margin-top:4px;font-size:12px;font-variant-numeric:tabular-nums}.priceOutcome.upside b{color:#58d5a7}.priceOutcome.downside b{color:#f07878}
+@media(max-width:600px){.priceAndOutcomes{align-items:flex-start;flex-direction:column;gap:6px}.priceOutcomes{width:100%;gap:6px}.priceOutcome{flex:1;min-width:0;padding:7px 8px}.priceOutcome span{font-size:6.5px}.priceOutcome b{font-size:12px}.candidateStats{display:none}}
