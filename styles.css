@@ -244,3 +244,24 @@ body {
 .recommendAction{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0 12px 36px;color:#8fa1b2;font-size:10px}.primaryButton.small{padding:8px 11px;min-height:34px}.candidateWrap{border-top:1px solid #202d3a}.candidateWrap .candidate{border-top:0}@media(max-width:600px){.recommendAction{padding-left:0;align-items:flex-start;flex-direction:column}.recommendAction button{width:100%}}
 .currentQuote{color:#77cdb0!important;font-size:8px!important;font-weight:600;}
 @media(max-width:600px){.currentQuote{font-size:8px!important}.sidebar nav{grid-template-columns:repeat(7,minmax(0,1fr))}.navItem,.navItem.active,.navItem:not(.active){font-size:6.5px;gap:2px}.navItem svg{width:15px;height:15px}}
+
+
+/* Prominent quote pill and readable screening diagnostics */
+.pricePill{display:inline-flex;flex-direction:column;align-items:flex-start;gap:2px;width:max-content;max-width:100%;margin-top:8px;padding:8px 12px;border:1px solid #286451;border-radius:10px;background:linear-gradient(135deg,#12352d,#10251f);box-shadow:inset 0 1px #ffffff08}
+.pricePill>span{font-size:8px;letter-spacing:1px;font-weight:800;color:#80cdb1}
+.pricePill>b{font:750 20px Manrope;color:#e4fff3;line-height:1.2;font-variant-numeric:tabular-nums}
+.pricePill>small{font-size:8px;color:#8fa99f;margin:1px 0 0}
+.strategyStockInfo{display:grid;gap:5px;min-width:0}
+.strategyPricePill{margin:3px 0 2px}
+.filterSummary{padding:13px 15px;margin:0 0 13px;border:1px solid #2b4050;border-radius:10px;background:#101d28;color:#b9c8d4}
+.filterSummaryTitle{display:flex;align-items:center;gap:10px}
+.filterIcon{width:31px;height:31px;display:grid;place-items:center;border-radius:8px;background:#17352f;color:#7bd8b5}
+.filterSummaryTitle b{display:block;font:650 12px Manrope;color:#e2edf3}
+.filterSummaryTitle small{display:block;margin-top:3px;color:#8498a9;font-size:9px}
+.filterSummary p{margin:10px 0 0;font-size:10px;line-height:1.55;color:#b2c1cc}
+.dataInfo{display:flex;align-items:flex-start;gap:9px;padding:11px 13px;margin:12px 0;border:1px solid #2b3d49;border-radius:8px;background:#101b25;color:#9eb0bd;font-size:10px;line-height:1.5}
+.dataInfo>span{color:#75cbb0;flex:none;margin-top:1px}.dataInfo p{margin:0}
+@media(max-width:600px){.pricePill{padding:7px 10px;margin-top:7px}.pricePill>b{font-size:19px}.filterSummary{padding:12px}.filterSummary p{font-size:10px}.strategyPricePill{margin:5px 0}.strategyStockInfo>small{line-height:1.5}}
+
+/* Strategy workspace: settings, backtesting and strategy lab live under one tab. */
+.strategySubnav{display:flex;gap:7px;margin:0 0 16px;padding:5px;border:1px solid #202d3a;background:#0c151f;border-radius:9px;width:max-content;max-width:100%}.strategySubnav button{border:0;border-radius:7px;padding:10px 15px;background:transparent;color:#91a2b4;font-size:10px;font-weight:700;cursor:pointer}.strategySubnav button.active{background:#1b3034;color:#67d5b1;box-shadow:inset 0 0 0 1px #285144}@media(max-width:600px){.strategySubnav{width:100%;display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}.strategySubnav button{padding:10px 5px;font-size:9px}}
