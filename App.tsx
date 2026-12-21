@@ -32,6 +32,8 @@ type Dashboard = {
   market_regime?: { regime: string; label: string; reason: string; volatility_20d?: number|null; return_60d?: number|null };
   effective_weights?: Record<string, number>;
   warnings: string[];
+  data_exclusions?: {ticker:string;status:string;queue_status?:string;reason:string}[];
+  data_exclusion_count?: number;
 };
 const API = (import.meta as any).env?.VITE_API_URL || "";
 const defaultStrategy: Strategy = {
@@ -202,9 +204,10 @@ function Recommendations({dashboard,loading,onRefresh,selected,onAdd}:{dashboard
   const chosen=new Set(selected.map(x=>x.ticker));
   const filterNote=dashboard?.warnings?.find(w=>w.startsWith("Candidate filtering:"));
   const fundamentalsNote=dashboard?.warnings?.find(w=>w.startsWith("Quality and valuation scores"));
-  const otherWarnings=dashboard?.warnings?.filter(w=>w!==filterNote&&w!==fundamentalsNote)||[];
+  const otherWarnings=dashboard?.warnings?.filter(w=>w!==filterNote&&w!==fundamentalsNote&&!w.startsWith("Market-data exclusions:"))||[];
   return <>
     {filterNote&&<section className="filterSummary"><div className="filterSummaryTitle"><span className="filterIcon"><Activity size={16}/></span><div><b>Candidate filtering</b><small>{dashboard?.summary.screened??0} stocks screened · {dashboard?.summary.qualified??0} qualified</small></div></div><p>{filterNote.replace(/^Candidate filtering: /,"")}</p></section>}
+    {!!dashboard?.data_exclusions?.length&&<section className="dataExclusionPanel"><div className="dataExclusionHeading"><span><Database size={16}/></span><div><b>Excluded due to missing market data</b><small>{dashboard.data_exclusions.length} ticker(s) were not scored. These are data gaps, not failed investment filters.</small></div></div><div className="dataExclusionList">{dashboard.data_exclusions.slice(0,30).map(item=><div className="dataExclusionRow" key={item.ticker}><b>{item.ticker}</b><span className="dataStatusTag">{item.queue_status==="pending"||item.queue_status==="in_progress"?"Refresh queued":item.queue_status==="failed"?"Download failed":item.status==="stale_data"?"Stale history":item.status==="benchmark_unavailable"?"Benchmark unavailable":"No history"}</span><small>{item.reason}</small></div>)}</div>{dashboard.data_exclusions.length>30&&<p className="muted">Showing first 30 of {dashboard.data_exclusions.length} affected tickers.</p>}</section>}
     <section className="panel"><div className="sectionTitle"><div><div className="eyebrow">DISCOVERY</div><h2>Ranked opportunities</h2><p>Atlas evaluates your universe and ranks candidates. Nothing enters My Strategy until you add it.</p></div><button className="secondaryButton" onClick={onRefresh} disabled={loading}><RefreshCw size={15}/> Refresh</button></div>
     {loading&&!list.length?<div className="empty">Updating market data and building recommendations…</div>:!list.length?<div className="empty"><h2>No recommendations available yet</h2><p>Atlas will display candidates here as market data becomes available. Check the data status above.</p></div>:<div className="candidateList">{list.map((c,i)=><div key={c.ticker} className="candidateWrap"><CandidateRow c={c} rank={i+1}/><div className="recommendAction"><span>{money(c.allocation||c.position_cost||0)} suggested allocation · {c.recommended_shares??c.shares??0} shares</span><button className="primaryButton small" disabled={chosen.has(c.ticker)} onClick={()=>onAdd(c)}>{chosen.has(c.ticker)?"Added to strategy":"Add to My Strategy"}</button></div></div>)}</div>}
     </section>

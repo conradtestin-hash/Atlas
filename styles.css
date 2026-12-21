@@ -360,3 +360,16 @@ body {
 .candidateStats b.green{color:#58d5a7}
 .candidateStats b.red{color:#f07878}
 @media(max-width:600px){.discoverySearch{flex-wrap:wrap}.discoverySearch input{flex-basis:100%;width:100%}.discoverySearch button{flex:1}.candidateStats small{max-width:88px;line-height:1.25}}
+
+/* Explicit diagnostic list for symbols excluded because market data is absent or stale. */
+.dataExclusionPanel{margin:0 0 16px;padding:15px;border:1px solid #57462a;border-radius:11px;background:linear-gradient(145deg,#1b1a16,#141b20)}
+.dataExclusionHeading{display:flex;align-items:flex-start;gap:10px}
+.dataExclusionHeading>span{width:31px;height:31px;flex:none;display:grid;place-items:center;border-radius:8px;background:#3a3020;color:#e7b96a}
+.dataExclusionHeading b{display:block;color:#f0dfbd;font:650 12px Manrope,sans-serif}
+.dataExclusionHeading small{display:block;margin-top:4px;color:#a99a7f;font-size:10px;line-height:1.45}
+.dataExclusionList{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;margin-top:12px}
+.dataExclusionRow{display:grid;grid-template-columns:auto auto;align-items:center;gap:5px 8px;padding:9px 10px;border:1px solid #3b352a;border-radius:8px;background:#171b1e}
+.dataExclusionRow>b{color:#e7edf0;font-size:11px}
+.dataStatusTag{justify-self:end;padding:3px 6px;border-radius:5px;background:#332d22;color:#e8bd73;font-size:8px;font-weight:750}
+.dataExclusionRow>small{grid-column:1/-1;color:#9ba8ad;font-size:9px;line-height:1.4}
+@media(max-width:600px){.dataExclusionList{grid-template-columns:1fr}.dataExclusionPanel{padding:12px}}

@@ -734,7 +734,8 @@ def run_screen(strategy: dict):
 
     tickers = strategy["universe"]
     candidates, warnings = [], []
-    rejection_counts = {"stale_data": 0, "missing_history": 0, "price_filter": 0, "liquidity_filter": 0, "volatility_filter": 0, "score_filter": 0}
+    rejection_counts = {"stale_data": 0, "missing_history": 0, "price_filter": 0, "liquidity_filter": 0, "volatility_filter": 0, "score_filter": 0, "calculation_error": 0}
+    data_exclusions = []
     benchmark_return = None
     all_symbols = list(dict.fromkeys(["SPY"] + tickers))
     histories, data_status = fetch_market_histories(all_symbols, period="1y", min_observations=80)
@@ -743,6 +744,11 @@ def run_screen(strategy: dict):
     market = classify_market_regime(sp) if sp is not None else classify_market_regime(None)
     effective_weights = weights_for_regime(market["regime"], strategy.get("weights"))
     benchmark_stale = "SPY" in data_status["stale"]
+    with engine.connect() as conn:
+        queue_rows = conn.execute(text(
+            "SELECT ticker,status,last_error FROM market_data_sync_queue"
+        )).mappings().all()
+    queue_by_ticker = {row["ticker"]: dict(row) for row in queue_rows}
     if sp is None:
         warnings.append("SPY benchmark history is unavailable. Market regime is unknown; recommendations are withheld until benchmark data is available.")
     elif benchmark_stale:
@@ -757,13 +763,28 @@ def run_screen(strategy: dict):
     effective_strategy = dict(strategy)
     effective_strategy["weights"] = effective_weights
 
+    if sp is None or benchmark_stale:
+        reason = "Benchmark data unavailable: SPY history is missing or stale, so Atlas withheld the technical screen."
+        for ticker in tickers:
+            data_exclusions.append({"ticker": ticker, "status": "benchmark_unavailable", "reason": reason})
     for ticker in ([] if sp is None or benchmark_stale else tickers):
         if ticker in data_status["stale"]:
             rejection_counts["stale_data"] += 1
+            queue = queue_by_ticker.get(ticker, {})
+            status = queue.get("status") or "refresh_pending"
+            data_exclusions.append({"ticker": ticker, "status": "stale_data", "queue_status": status,
+                                    "reason": "Cached price history is more than four calendar days old; Atlas withheld this ticker until refreshed."})
             continue
         hist = histories.get(ticker)
-        if hist is None or hist.empty:
+        if hist is None or hist.empty or len(hist) < 80:
             rejection_counts["missing_history"] += 1
+            queue = queue_by_ticker.get(ticker, {})
+            status = queue.get("status") or ("pending" if ticker in data_status.get("missing", []) else "not_queued")
+            last_error = queue.get("last_error")
+            reason = ("Market history is being downloaded." if status in ("pending", "in_progress") else
+                      f"Market-data download failed: {last_error}" if status == "failed" and last_error else
+                      "No usable price history is cached; a refresh is required.")
+            data_exclusions.append({"ticker": ticker, "status": "missing_market_data", "queue_status": status, "reason": reason})
             continue
         try:
             c = score_candidate(ticker, hist, {}, effective_strategy, benchmark_return)
@@ -780,13 +801,19 @@ def run_screen(strategy: dict):
                 rejection_counts["score_filter"] += 1
                 continue
             candidates.append(c)
-        except Exception:
+        except Exception as exc:
+            rejection_counts["calculation_error"] += 1
+            data_exclusions.append({"ticker": ticker, "status": "calculation_error",
+                                    "reason": f"Market data was present, but Atlas could not calculate the score: {str(exc)[:180]}"})
             continue
 
     warnings.extend(data_status["warnings"])
     rejected_summary = ", ".join(f"{count} {key.replace('_',' ')}" for key,count in rejection_counts.items() if count)
     if rejected_summary:
         warnings.append(f"Candidate filtering: {len(candidates)} qualified; excluded counts: {rejected_summary}. Stocks failing one or more filters are not shown as buy recommendations.")
+    if data_exclusions:
+        data_count = sum(1 for item in data_exclusions if item["status"] in ("missing_market_data", "stale_data", "benchmark_unavailable"))
+        warnings.append(f"Market-data exclusions: {data_count} ticker(s) were not evaluated because price history is missing, stale, or benchmark data is unavailable.")
     if not candidates:
         warnings.append(
             "No symbols qualified. Yahoo Finance may be rate-limiting requests, or the strategy filters may be too restrictive."
@@ -851,6 +878,8 @@ def run_screen(strategy: dict):
         "alternates": alternates,
         "speculative": [],
         "summary": summary,
+        "data_exclusions": data_exclusions,
+        "data_exclusion_count": len(data_exclusions),
         "warnings": warnings
     }
     with _SCREEN_CACHE_LOCK:
