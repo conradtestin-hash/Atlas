@@ -46,7 +46,7 @@ const money = (n:number) => n.toLocaleString("en-US",{style:"currency",currency:
 const pct = (n:number) => `${n>=0?"+":""}${n.toFixed(1)}%`;
 
 function App() {
-  const [tab,setTab] = useState("Overview");
+  const [tab,setTab] = useState("Recommendations");
   const [strategy,setStrategy] = useState<Strategy>(defaultStrategy);
   const [dashboard,setDashboard] = useState<Dashboard|null>(null);
   const [loading,setLoading] = useState(false);
@@ -61,11 +61,15 @@ function App() {
   const [error,setError] = useState("");
   const [marketDataStatus,setMarketDataStatus] = useState<MarketDataStatus|null>(null);
   const [cash,setCash] = useState<any>(null);
+  const [selectedStocks,setSelectedStocks] = useState<any[]>([]);
   const [cashAmount,setCashAmount] = useState("1000");
   const [cashNote,setCashNote] = useState("");
   const [cashAction,setCashAction] = useState("deposit");
   const [cashBusy,setCashBusy] = useState(false);
   const refreshCash = async()=>{try{const r=await fetch(`${API}/api/cash`);if(r.ok)setCash(await r.json());}catch{}};
+  const refreshSelected = async()=>{try{const r=await fetch(`${API}/api/strategy/stocks`);if(r.ok){const d=await r.json();setSelectedStocks(d.stocks||[]);}}catch{}};
+  const addToStrategy = async(c:Candidate)=>{try{const r=await fetch(`${API}/api/strategy/stocks`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({ticker:c.ticker,recommendation:c})});if(!r.ok)throw new Error(await r.text());const d=await r.json();setSelectedStocks(d.stocks||[]);setMessage(`${c.ticker} added to My Strategy.`);}catch(e:any){setError(e.message||"Could not add stock.");}};
+  const removeFromStrategy = async(ticker:string)=>{try{const r=await fetch(`${API}/api/strategy/stocks/${ticker}`,{method:"DELETE"});if(r.ok){const d=await r.json();setSelectedStocks(d.stocks||[]);}}catch{}};
   const submitCash = async()=>{setCashBusy(true);setError("");try{const r=await fetch(`${API}/api/cash/transaction`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:cashAction,amount:Number(cashAmount),note:cashNote})});const d=await r.json();if(!r.ok)throw new Error(d.detail||"Cash update failed.");setCash(d);setCashNote("");setMessage("Cash ledger updated.");}catch(e:any){setError(e.message||"Cash update failed.");}finally{setCashBusy(false);}};
   const refreshMarketDataStatus = async () => { try { const r=await fetch(`${API}/api/market-data/status`); if(r.ok) setMarketDataStatus(await r.json()); } catch {} };
 
@@ -74,8 +78,20 @@ function App() {
     try {
       const r = await fetch(`${API}/api/dashboard`);
       if (!r.ok) throw new Error(await r.text());
-      const d = await r.json(); setStrategy(d.strategy); setTickerText(d.strategy.universe.join(", "));
-      setDashboard(d); setMessage(d.data_status === "daily_unofficial" ? "Latest available daily quotes retrieved from Yahoo Finance via yfinance (unofficial; not an intraday feed)." : d.data_status === "cached_daily" ? "Screen results are using saved daily price history. Check the data warnings for stale symbols or unavailable prices." : d.data_status === "not_run" ? "Ready to screen. Market data is requested only when you select Run stock screen." : "No usable quotes available. Check market-data warnings and provider status.");
+      const d = await r.json(); setStrategy(d.strategy); setTickerText(d.strategy.universe.join(", ")); setDashboard(d);
+      // Automatically discover current recommendations on page load. No manual screen action required.
+      let activeStrategy=d.strategy;
+      if (!(sessionStorage.getItem("atlas_auto_optimized") === "1")) {
+        try {
+          const opt=await fetch(`${API}/api/strategy/optimize`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy:d.strategy})});
+          if(opt.ok){const result=await opt.json();if(result.weights){activeStrategy={...d.strategy,weights:result.weights};setStrategy(activeStrategy);setOptimization(result);await fetch(`${API}/api/strategies`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(activeStrategy)});}}
+          if(opt?.ok) sessionStorage.setItem("atlas_auto_optimized","1");
+        } catch {}
+      }
+      const sr=await fetch(`${API}/api/screen`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy:activeStrategy})});
+      if(sr.ok){const fresh=await sr.json();setDashboard(fresh);setMessage(`Recommendations updated · ${fresh.summary.qualified} qualified stocks · optimization applied automatically where historical data permits.`);}
+      else setMessage("Showing the latest saved results. Market data may be updating or temporarily unavailable.");
+      await refreshSelected(); await refreshCash(); await refreshMarketDataStatus();
     } catch(e:any) { setError(e.message || "Unable to load Atlas."); }
     finally { setLoading(false); }
   };
@@ -104,8 +120,8 @@ function App() {
   const optimizeStrategy=async()=>{setLoading(true);setError("");try{const requestStrategy={...strategy,universe:tickerText.split(/[\s,;]+/).map(x=>x.trim().toUpperCase()).filter(Boolean)};const r=await fetch(`${API}/api/strategy/optimize`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy:requestStrategy})});const d=await r.json();if(!r.ok)throw new Error(d.detail||"Strategy optimization failed.");setOptimization(d);}catch(e:any){setError(e.message||"Strategy optimization failed.");}finally{setLoading(false);}};
   const applyOptimization=()=>{if(!optimization)return;setStrategy(s=>({...s,weights:optimization.weights}));setSaved(false);setMessage("Optimized scoring profile applied. Save a new strategy version to keep it.");};
   const runStrategyLab=async()=>{setLoading(true);setError("");try{const requestStrategy={...strategy,universe:tickerText.split(/[\s,;]+/).map(x=>x.trim().toUpperCase()).filter(Boolean)};setStrategy(requestStrategy);const r=await fetch(`${API}/api/strategy-lab`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy:requestStrategy})});const d=await r.json();if(!r.ok)throw new Error(d.detail||"Walk-forward validation failed.");setStrategyLab(d);await getLabHistory();}catch(e:any){setError(e.message||"Walk-forward validation failed.");}finally{setLoading(false);}};
-  useEffect(()=>{load();getVersions();getLabHistory();refreshMarketDataStatus();refreshCash();const id=window.setInterval(()=>{refreshMarketDataStatus();refreshCash();},60000);return()=>window.clearInterval(id);},[]);
-  const nav=[["Overview",LayoutDashboard],["Cash",Wallet],["Strategy Settings",SlidersHorizontal],["Backtesting",BarChart3],["Strategy Lab",FlaskConical],["Watchlist",Bookmark]] as const;
+  useEffect(()=>{load();getVersions();getLabHistory();refreshMarketDataStatus();refreshCash();refreshSelected();const id=window.setInterval(()=>{refreshMarketDataStatus();refreshCash();},60000);return()=>window.clearInterval(id);},[]);
+  const nav=[["Recommendations",TrendingUp],["My Strategy",Bookmark],["Cash",Wallet],["Strategy Settings",SlidersHorizontal]] as const;
   const update=(key:keyof Strategy,value:any)=>{setStrategy(s=>({...s,[key]:value}));setSaved(false);};
   return <div className="shell">
     <aside className="sidebar">
@@ -118,11 +134,12 @@ function App() {
     <main className="main">
       <header className="topbar"><div>Workspace <span>/</span> <b>{tab}</b></div><div className="topRight"><span className="statusPill"><i/> RULE-BASED ENGINE</span><button className="iconButton" onClick={load}><RefreshCw size={17}/></button></div></header>
       <div className="content">
-        <div className="pageHead"><div><div className="eyebrow">QUANTITATIVE INVESTMENT WORKSPACE</div><h1>{tab==="Overview"?"Your market dashboard":tab}</h1><p>Transparent screening, measurable risk, and updateable strategy rules.</p></div><button className="primaryButton" onClick={screen} disabled={loading}><RefreshCw size={16}/>{loading?"Working…":"Run stock screen"}</button></div>
+        <div className="pageHead"><div><div className="eyebrow">QUANTITATIVE INVESTMENT WORKSPACE</div><h1>{tab==="Recommendations"?"Stock recommendations":tab}</h1><p>Transparent screening, measurable risk, and updateable strategy rules.</p></div><button className="primaryButton" onClick={screen} disabled={loading}><RefreshCw size={16}/>{loading?"Updating…":"Refresh recommendations"}</button></div>
         <div className="notice"><span><i/> {message}</span><span>{strategy.horizon_days} trading-day return window</span></div>
         <div className="notice marketQueueNotice"><span><i/> Market data · {marketDataStatus?.cached_symbols ?? 0} symbols cached · {marketDataStatus?.queue_completed ?? 0} completed · {marketDataStatus?.queue_pending ?? 0} queued{marketDataStatus?.current_ticker ? ` · Fetching ${marketDataStatus.current_ticker}` : ""}</span><span>{marketDataStatus?.worker_active ? `Serial sync · one ticker every ${marketDataStatus.request_interval_seconds}s · no cooldown` : marketDataStatus?.queue_failed ? `${marketDataStatus.queue_failed} failed` : "Queue idle · no cooldown"}</span></div>
         {error&&<div className="error"><CircleAlert size={16}/>{error}</div>}
-        {tab==="Overview"&&<Overview dashboard={dashboard} loading={loading} onScreen={screen}/>}
+        {tab==="Recommendations"&&<Recommendations dashboard={dashboard} loading={loading} onRefresh={screen} selected={selectedStocks} onAdd={addToStrategy}/>}
+        {tab==="My Strategy"&&<MyStrategy stocks={selectedStocks} onRemove={removeFromStrategy}/> }
         {tab==="Cash"&&<section className="panel settings"><div className="sectionTitle"><div><div className="eyebrow">STRATEGY CAPITAL</div><h2>Cash management</h2><p>Opening balance is $10,000. Deposits, withdrawals and reserve movements are recorded in a persistent ledger.</p></div><Wallet size={19}/></div>
           <div className="metricsGrid"><Metric label="TOTAL STRATEGY CASH" value={money(cash?.total_cash??10000)}/><Metric label="AVAILABLE TO INVEST" value={money(cash?.available_cash??10000)}/><Metric label="RESERVED CASH" value={money(cash?.reserved_cash??0)}/><Metric label="LAST CASH UPDATE" value={cash?.updated_at?new Date(cash.updated_at).toLocaleDateString():"Opening balance"}/></div>
           <div className="subsection"><h3>Record a cash movement</h3><p>Deposit adds money, withdrawal removes available cash, reserve moves available cash into your protected reserve, and release makes reserved cash available again.</p>
@@ -133,36 +150,14 @@ function App() {
           <div className="riskNote"><ShieldCheck size={16}/>Cash movements are separate from stock purchases. Available cash will be reduced by purchases when trade tracking is enabled; reserves cannot be allocated to recommendations.</div>
         </section>}
         {tab==="Strategy Settings"&&<section className="panel settings">
-          <div className="sectionTitle"><div><div className="eyebrow">CONFIGURATION</div><h2>Strategy parameters</h2><p>Changes are saved as a new version. Existing recommendations retain their original version.</p></div><span className={saved?"savedTag":"unsavedTag"}>{saved?"Saved":"Unsaved changes"}</span></div>
+          <div className="sectionTitle"><div><div className="eyebrow">YOUR INVESTMENT RULES</div><h2>Strategy settings</h2><p>Just three settings. Atlas automatically optimizes the scoring model and applies it when data supports it.</p></div></div>
           <div className="settingsGrid">
-            <Field label="Strategy name"><input value={strategy.name} onChange={e=>update("name",e.target.value)}/></Field>
-            <Field label="Investment return window (trading days)"><input type="number" min="5" max="252" value={strategy.horizon_days} onChange={e=>update("horizon_days",+e.target.value)}/></Field>
-            <Field label="Model capital ($)"><input type="number" min="100" value={strategy.capital} onChange={e=>update("capital",+e.target.value)}/></Field>
-            <Field label="Maximum planned loss (%)"><input type="number" min=".5" max="30" step=".5" value={strategy.max_loss_pct} onChange={e=>update("max_loss_pct",+e.target.value)}/></Field>
-            <Field label="Target return (%)"><input type="number" min="1" max="50" step=".5" value={strategy.target_return_pct} onChange={e=>update("target_return_pct",+e.target.value)}/></Field>
-            <Field label="Minimum opportunity score"><input type="number" min="0" max="100" value={strategy.min_score} onChange={e=>update("min_score",+e.target.value)}/></Field>
-            <Field label="Primary picks"><input type="number" min="1" max="20" value={strategy.primary_count} onChange={e=>update("primary_count",+e.target.value)}/></Field>
-            <Field label="Alternates"><input type="number" min="0" max="30" value={strategy.alternate_count} onChange={e=>update("alternate_count",+e.target.value)}/></Field>
-            <Field label="Speculative sleeve cap ($)"><input type="number" min="0" value={strategy.speculative_cap} onChange={e=>update("speculative_cap",+e.target.value)}/></Field>
-            <Field label="Minimum share price ($)"><input type="number" min=".01" step=".5" value={strategy.min_price} onChange={e=>update("min_price",+e.target.value)}/></Field>
-            <Field label="Minimum average daily volume"><input type="number" min="0" step="100000" value={strategy.min_avg_volume} onChange={e=>update("min_avg_volume",+e.target.value)}/></Field>
-            <Field label="Maximum ATR / price (%)"><input type="number" min="1" max="50" step=".5" value={strategy.max_atr_pct} onChange={e=>update("max_atr_pct",+e.target.value)}/></Field>
+            <Field label="Investment window (trading days)"><input type="number" min="5" max="252" value={strategy.horizon_days} onChange={e=>update("horizon_days",+e.target.value)}/></Field>
+            <Field label="Planned maximum loss (%)"><input type="number" min="0.5" max="30" step="0.5" value={strategy.max_loss_pct} onChange={e=>update("max_loss_pct",+e.target.value)}/></Field>
+            <Field label="Target return (%)"><input type="number" min="1" max="100" step="0.5" value={strategy.target_return_pct} onChange={e=>update("target_return_pct",+e.target.value)}/></Field>
           </div>
-          <div className="riskNote"><ShieldCheck size={16}/>The return window controls the period used for projected upside, downside and target calculations. Save the strategy to persist changes. Existing positions should receive proposed target updates for your approval rather than being silently overwritten.</div>
-          <div className="subsection optimizerSection"><div className="weightHeading"><div><h3>Automatic strategy optimization</h3><p>Atlas searches historical walk-forward results to find a scoring mix. No manual sliders.</p></div><button className="primaryButton small" onClick={optimizeStrategy} disabled={loading}>{loading?"Optimizing…":"Find optimized settings"}</button></div>
-            <div className="weightExplanation">Current scoring profile: {Object.entries(strategy.weights as Record<string,number>).filter(([k,v])=>k!=="quality"&&k!=="valuation"&&v>0).map(([k,v])=>`${k.replace("_"," ")} ${v}%`).join(" · ")}. Market-regime profiles still adapt automatically when screening.</div>
-            {optimization&&<div className="optimizationResult"><div className="optimizationTop"><div><span className="eyebrow">HISTORICAL SEARCH RESULT</span><h3>{optimization.profile_name}</h3><p>{optimization.profiles_tested} profiles tested · {optimization.valid_periods} valid forward periods</p></div><span className="savedTag">Ready to apply</span></div>
-              <div className="metricsGrid"><Metric label="ANNUALIZED RETURN" value={`${optimization.metrics.annualized_return_pct??"N/A"}%`}/><Metric label="MAX DRAWDOWN" value={`${optimization.metrics.max_drawdown_pct??"N/A"}%`}/><Metric label="WIN RATE" value={`${optimization.metrics.win_rate_pct??"N/A"}%`}/><Metric label="SHARPE" value={optimization.metrics.sharpe??"N/A"}/></div>
-              <div className="optimizedWeights">{Object.entries(optimization.weights).filter(([k])=>k!=="quality"&&k!=="valuation").map(([k,v])=><span key={k}><b>{v}%</b>{k.replace("_"," ")}</span>)}</div>
-              <h4>Why Atlas chose these settings</h4><ul>{optimization.explanation.map((x,i)=><li key={i}>{x}</li>)}</ul>
-              <p className="muted">{optimization.search_method}</p>
-              <button className="secondaryButton" onClick={applyOptimization}>Apply optimized settings</button>
-              {optimization.caveats.map((x,i)=><p className="muted" key={i}>{x}</p>)}
-            </div>}
-          </div>
-          <div className="subsection"><h3>Stock universe</h3><p>Add symbols you want Atlas to evaluate. Run stock screen to calculate a proposed entry, ATR-based stop, and 2:1 reward-to-risk target for each qualifying ticker. These are research levels, not orders.</p><textarea rows={5} value={tickerText} onChange={e=>{setTickerText(e.target.value);setSaved(false)}}/></div>
-          <div className="settingsActions"><button className="secondaryButton" onClick={()=>{setStrategy(defaultStrategy);setTickerText(defaultStrategy.universe.join(", "));setSaved(false)}}>Reset defaults</button><button className="primaryButton" onClick={saveStrategy}><Save size={16}/>Save new strategy version</button></div>
-          <div className="subsection"><h3>Saved strategy versions</h3>{versions.length?versions.map(v=><div className="versionRow" key={v.version}><span><b>v{v.version} · {v.name}</b><small>{new Date(v.created_at).toLocaleString()}</small></span><button className="secondaryButton small" onClick={async()=>{const r=await fetch(`${API}/api/strategies/${v.version}`);const d=await r.json();setStrategy(d.strategy);setTickerText(d.strategy.universe.join(", "));setSaved(true)}}>Load</button></div>):<p className="muted">No saved versions yet.</p>}</div>
+          <div className="riskNote"><ShieldCheck size={16}/>Optimization is automatic. Your investment window, planned loss and target return guide recommendations and position sizing. Changes apply to new recommendations; existing positions are never silently changed.</div>
+          <div className="settingsActions"><button className="primaryButton" onClick={async()=>{setLoading(true);try{const universe=tickerText.split(/[\s,;]+/).map(x=>x.trim().toUpperCase()).filter(Boolean);let next={...strategy,universe};const opt=await fetch(`${API}/api/strategy/optimize`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy:next})});if(opt.ok){const result=await opt.json();if(result.weights){next={...next,weights:result.weights};setOptimization(result);}}const r=await fetch(`${API}/api/strategies`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(next)});if(!r.ok)throw new Error(await r.text());setStrategy(next);setSaved(true);setMessage("Settings saved; automatic optimization applied where historical data permits.");}catch(e:any){setError(e.message||"Could not save settings.");}finally{setLoading(false);}await screen();}} disabled={loading}>Save settings</button></div>
         </section>}
         {tab==="Backtesting"&&<section className="panel settings"><div className="sectionTitle"><div><div className="eyebrow">HISTORICAL VALIDATION</div><h2>Test the current strategy</h2><p>Uses the selected ticker universe and available historical price data. Results are historical simulations, not forecasts.</p></div></div><button className="primaryButton" onClick={runBacktest} disabled={loading}><BarChart3 size={16}/>Run 2-year backtest</button>{backtest&&<div className="backtestResults"><div className="metricsGrid"><Metric label="TRADES SIMULATED" value={backtest.trades} /><Metric label="WIN RATE" value={`${backtest.win_rate}%`}/><Metric label="AVERAGE RETURN" value={`${backtest.average_return}%`}/><Metric label="MAX DRAWDOWN" value={`${backtest.max_drawdown}%`}/></div><p>{backtest.note}</p><p className="muted">Backtest assumes end-of-day signals, next-session execution, configured stop/target rules, and excludes taxes. Slippage/fees are parameterized estimates.</p></div>}</section>}
         {tab==="Strategy Lab"&&<section className="panel settings">
@@ -186,13 +181,22 @@ function App() {
           <div className="subsection"><h3>Saved validation history</h3>{labHistory.length?labHistory.map(h=><div className="versionRow" key={h.id}><span><b>{new Date(h.created_at).toLocaleDateString()} · {h.strategy_name}</b><small>Adaptive {h.adaptive_return_pct===null?"N/A":pct(h.adaptive_return_pct)} · Fixed {h.static_return_pct===null?"N/A":pct(h.static_return_pct)} · SPY {h.benchmark_return_pct===null?"N/A":pct(h.benchmark_return_pct)} · {h.periods??"—"} periods</small></span></div>):<p className="muted">No saved validation runs yet.</p>}</div>
         </section>}
         {tab==="Watchlist"&&<section className="panel settings"><div className="sectionTitle"><div><div className="eyebrow">TRACKED SYMBOLS</div><h2>Your screening universe</h2><p>Manage the tickers evaluated by the quantitative engine in Strategy Settings.</p></div></div><div className="tickerCloud">{strategy.universe.map(t=><span key={t}>{t}</span>)}</div><button className="secondaryButton" onClick={()=>setTab("Strategy Settings")}>Edit universe</button></section>}
-        <footer><span>ATLAS <b>v0.3.0</b></span><span>Market data: Yahoo Finance via yfinance · daily, unofficial feed</span><span>Informational research only · no automated trading</span></footer>
+        <footer><span>ATLAS <b>v0.4.0</b></span><span>Market data: Yahoo Finance via yfinance · daily, unofficial feed</span><span>Informational research only · no automated trading</span></footer>
       </div>
     </main>
   </div>;
 }
 function Field({label,children}:{label:string;children:any}){return <label className="field"><span>{label}</span>{children}</label>}
 function Metric({label,value}:{label:string;value:string|number}){return <div className="miniMetric"><small>{label}</small><b>{value}</b></div>}
+function Recommendations({dashboard,loading,onRefresh,selected,onAdd}:{dashboard:Dashboard|null;loading:boolean;onRefresh:()=>void;selected:any[];onAdd:(c:Candidate)=>void}){
+  const list=[...(dashboard?.primary||[]),...(dashboard?.alternates||[]),...(dashboard?.speculative||[])];
+  const chosen=new Set(selected.map(x=>x.ticker));
+  return <><section className="panel"><div className="sectionTitle"><div><div className="eyebrow">DISCOVERY</div><h2>Ranked opportunities</h2><p>Atlas evaluates your universe and ranks candidates. Nothing enters My Strategy until you add it.</p></div><button className="secondaryButton" onClick={onRefresh} disabled={loading}><RefreshCw size={15}/> Refresh</button></div>
+    {loading&&!list.length?<div className="empty">Updating market data and building recommendations…</div>:!list.length?<div className="empty"><h2>No recommendations available yet</h2><p>Atlas will display candidates here as market data becomes available. Check the data status above.</p></div>:<div className="candidateList">{list.map((c,i)=><div key={c.ticker} className="candidateWrap"><CandidateRow c={c} rank={i+1}/><div className="recommendAction"><span>{money(c.allocation||c.position_cost||0)} suggested allocation · {c.recommended_shares??c.shares??0} shares</span><button className="primaryButton small" disabled={chosen.has(c.ticker)} onClick={()=>onAdd(c)}>{chosen.has(c.ticker)?"Added to strategy":"Add to My Strategy"}</button></div></div>)}</div>}
+    </section>{dashboard?.warnings?.length? <div className="warningBox">{dashboard.warnings.map((w,i)=><p key={i}><CircleAlert size={14}/>{w}</p>)}</div>:null}<div className="dataFoot">Data as of {dashboard?.as_of?new Date(dashboard.as_of).toLocaleString():"waiting"} · Yahoo Finance via yfinance · daily data, not intraday.</div></>;
+}
+function MyStrategy({stocks,onRemove}:{stocks:any[];onRemove:(ticker:string)=>void}){return <section className="panel"><div className="sectionTitle"><div><div className="eyebrow">APPROVED STOCKS</div><h2>My Strategy</h2><p>Only stocks you explicitly add appear here.</p></div></div>{!stocks.length?<div className="empty"><Bookmark size={26}/><h2>No stocks selected</h2><p>Your strategy is empty. Review recommendations and add the stocks you want to follow.</p></div>:stocks.map((x,i)=>{const c=x.recommendation||{};return <div className="versionRow" key={x.ticker}><span><b>{x.ticker} · Score {Number(c.score||0).toFixed(0)}</b><small>Entry {money(c.entry||0)} · Stop {money(c.stop||0)} · Target {money(c.target||0)} · Added {new Date(x.added_at).toLocaleDateString()}</small></span><button className="secondaryButton small" onClick={()=>onRemove(x.ticker)}>Remove</button></div>})}</section>}
+
 function Overview({dashboard,loading,onScreen}:{dashboard:Dashboard|null;loading:boolean;onScreen:()=>void}){
   if(!dashboard)return <div className="empty panel"><BarChart3 size={28}/><h2>No screening results yet</h2><p>Run the stock screen to retrieve quotes, score your universe, and calculate risk-sized opportunities.</p><button className="primaryButton" onClick={onScreen} disabled={loading}>Run stock screen</button></div>;
   const chart=dashboard.primary.map((x,i)=>({name:x.ticker,score:x.score}));

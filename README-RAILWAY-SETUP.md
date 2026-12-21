@@ -1,8 +1,14 @@
-# Atlas — Research, Strategy and Cash Upgrade
+# Atlas — Simplified Recommendations and Strategy Upgrade
 
 This package contains the updated root-level Atlas application files for Railway.
 
 ## Included
+- Simplified navigation: Recommendations, My Strategy, Cash and Strategy Settings.
+- Recommendations automatically refresh on page load, with a manual Refresh recommendations button.
+- My Strategy starts empty and only contains stocks the user explicitly adds from recommendations; stocks can be removed.
+- Ranked recommendation cards retain quantitative scores, research reasoning, entry/stop/target levels and suggested allocation.
+- Automatic historical scoring optimization on first page load per browser tab/session, and when strategy settings are saved; no optimization button.
+- Strategy Settings contains only investment window, planned maximum loss and target return.
 - Existing quantitative stock research, scoring, position-sizing and strategy optimization features.
 - Persistent strategy cash ledger, initialized at **$10,000** on first database initialization.
 - Cash deposits, withdrawals, reserve allocations and reserve releases, with a timestamped activity history.
@@ -18,6 +24,9 @@ This package contains the updated root-level Atlas application files for Railway
 5. Verify `GET /api/health`, `GET /api/cash`, and `GET /api/dashboard`.
 
 Keep `DATABASE_URL` configured to the Railway PostgreSQL service. Cash balances and activity are stored in PostgreSQL when that variable points to PostgreSQL; SQLite is only the local fallback.
+
+## Recommendation and strategy behavior
+The strategy-selected stock list is stored in the database. The recommendations screen is separate and does not automatically add any candidate to My Strategy. The initial automatic optimizer needs at least 170 saved daily SPY observations and four complete forward periods; if data is insufficient, Atlas retains its current scoring profile and still attempts to display recommendations. A page load automatically requests a screen; if Yahoo data is still queued or rate-limited, the user can refresh after the queue completes.
 
 ## Cash ledger behavior
 The first database initialization creates a $10,000 opening cash balance. It does not reset balances on later deployments. Deposits increase total cash. Withdrawals decrease total cash only when enough unreserved cash is available. Reserving cash moves it from available to reserved; releasing a reserve moves it back. Every movement is recorded.

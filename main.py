@@ -174,6 +174,9 @@ def init_db():
         conn.execute(text("""CREATE TABLE IF NOT EXISTS market_data_worker_lease (
             id INTEGER PRIMARY KEY, owner TEXT NOT NULL DEFAULT '', lease_until REAL NOT NULL DEFAULT 0
         )"""))
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS strategy_selected_stocks (
+            ticker TEXT PRIMARY KEY, added_at TEXT NOT NULL, recommendation TEXT NOT NULL
+        )"""))
         conn.execute(text("""CREATE TABLE IF NOT EXISTS strategy_cash_state (
             id INTEGER PRIMARY KEY, total_cash REAL NOT NULL, reserved_cash REAL NOT NULL DEFAULT 0,
             updated_at TEXT NOT NULL
@@ -798,7 +801,15 @@ def run_screen(strategy: dict):
         available -= c["allocation"]
     for c in alternates:
         c["category"] = "Alternate"
-        c["share_rationale"] = "Alternate candidate only; Atlas calculates an executable share quantity if this name is promoted to the primary allocation."
+        risk_per_share = max(c["entry"] - c["stop"], 0.01)
+        suggested_shares = min(int(per_position / risk_per_share), int(strategy["capital"] / max(c["entry"], 0.01)))
+        c["shares"] = max(0, suggested_shares)
+        c["recommended_shares"] = c["shares"]
+        c["allocation"] = round(c["shares"] * c["entry"], 2)
+        c["position_cost"] = c["allocation"]
+        c["planned_loss"] = round(c["shares"] * risk_per_share, 2)
+        c["share_rationale"] = (f"Illustrative allocation if promoted: {c['shares']} whole shares, "
+            f"sized against the per-position risk budget. It is not included in current planned allocation.")
 
     summary = {
         "screened": len(tickers),
@@ -884,6 +895,26 @@ def market_data_status():
             "last_failure":last_error[0] if last_error else None,
             "worker_active":bool(_MARKET_DATA_WORKER_ACTIVE),
             "cache_storage":"DATABASE_URL (PostgreSQL on Railway recommended)"}
+
+@app.get("/api/strategy/stocks")
+def get_strategy_stocks():
+    with engine.connect() as conn:
+        rows=conn.execute(text("SELECT ticker,added_at,recommendation FROM strategy_selected_stocks ORDER BY added_at DESC")).all()
+    return {"stocks":[{"ticker":r[0],"added_at":r[1],"recommendation":json.loads(r[2])} for r in rows]}
+
+@app.post("/api/strategy/stocks")
+def add_strategy_stock(payload:dict[str,Any]):
+    ticker=str(payload.get("ticker","")).strip().upper()
+    recommendation=payload.get("recommendation") or {}
+    if not ticker or len(ticker)>20: raise HTTPException(422,"A valid ticker is required.")
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO strategy_selected_stocks(ticker,added_at,recommendation) VALUES (:t,:d,:r) ON CONFLICT(ticker) DO UPDATE SET recommendation=excluded.recommendation"),{"t":ticker,"d":datetime.now(timezone.utc).isoformat(),"r":json.dumps(recommendation)})
+    return get_strategy_stocks()
+
+@app.delete("/api/strategy/stocks/{ticker}")
+def remove_strategy_stock(ticker:str):
+    with engine.begin() as conn: conn.execute(text("DELETE FROM strategy_selected_stocks WHERE ticker=:t"),{"t":ticker.upper()})
+    return get_strategy_stocks()
 
 @app.get("/api/cash")
 def get_strategy_cash():
