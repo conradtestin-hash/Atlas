@@ -534,3 +534,121 @@ body {
  .strategyOutcome{padding:8px}
  .strategyOutcome b{font-size:14px}
 }
+
+
+/* Discovery cards: remove nested frames and use a deliberate responsive hierarchy */
+.candidateWrap{
+  position:relative;
+  display:block;
+  padding:18px;
+  margin:14px 0 0;
+  border:1px solid #2a3e4d;
+  border-radius:15px;
+  background:linear-gradient(150deg,#111e29 0%,#0d1721 80%);
+}
+.candidateWrap .candidate{
+  position:relative;
+  display:grid;
+  grid-template-columns:minmax(0,1fr) auto;
+  gap:14px 16px;
+  align-items:start;
+  padding:0 0 14px;
+  border:0!important;
+  border-radius:0!important;
+  background:transparent!important;
+  box-shadow:none!important;
+}
+.candidateWrap .rank{
+  position:absolute;left:0;top:3px;
+  display:grid;place-items:center;
+  width:30px;height:30px;
+  border-radius:9px;
+  background:#18312f;color:#65d9b1;
+  font-size:12px;font-weight:800;
+}
+.candidateWrap .candidateName{
+  grid-column:1;grid-row:1;
+  display:grid;gap:5px;
+  min-width:0;padding-left:43px;
+}
+.candidateWrap .candidateName>b{font-size:22px;line-height:1.15}
+.candidateWrap .candidateName>small{font-size:11px;line-height:1.4}
+.candidateWrap .scoreBox{
+  grid-column:2;grid-row:1;
+  display:grid;place-items:center;
+  min-width:76px;min-height:76px;
+  padding:10px 12px;
+  border-radius:12px;
+}
+.candidateWrap .scoreBox b{font-size:25px;line-height:1.1}
+.candidateWrap .scoreBox small{font-size:9px}
+.candidateWrap .priceAndOutcomes{
+  grid-column:1/-1;grid-row:2;
+  display:grid;
+  grid-template-columns:minmax(0,.9fr) minmax(0,1.35fr);
+  gap:10px;margin:0;
+  align-items:stretch;
+}
+.candidateWrap .pricePill{
+  display:flex;flex-direction:column;justify-content:center;
+  gap:6px;padding:12px 13px;min-height:88px;
+}
+.candidateWrap .pricePill>span,.candidateWrap .priceOutcome>span{
+  font-size:9px;line-height:1.25;letter-spacing:.55px;
+}
+.candidateWrap .pricePill>b{font-size:21px;line-height:1.2}
+.candidateWrap .pricePill>small{font-size:9px;line-height:1.35;overflow-wrap:anywhere}
+.candidateWrap .priceOutcomes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+.candidateWrap .priceOutcome{padding:12px 11px;gap:8px;align-content:center}
+.candidateWrap .priceOutcome>b{font-size:20px;line-height:1.15}
+.candidateWrap .levels{
+  grid-column:1/-1;grid-row:3;
+  display:grid;grid-template-columns:repeat(3,minmax(0,1fr));
+  gap:8px;margin:0;padding:13px 14px;
+}
+.candidateWrap .levels span{display:grid;gap:5px;font-size:10px}
+.candidateWrap .levels b{font-size:15px;line-height:1.2}
+.candidateWrap .candidateStats{display:none}
+.candidateWrap .researchToggle{
+  min-height:48px;padding:13px 2px 2px;
+  font-size:11px;line-height:1.4;
+}
+.candidateWrap .researchDetails{padding:15px 2px 4px}
+.candidateWrap .recommendAction{gap:12px;padding-top:14px}
+.candidateWrap .recommendAction button{min-height:44px;padding:11px 17px}
+@media(max-width:760px){
+  .candidateWrap{padding:15px;margin-top:12px;border-radius:13px}
+  .candidateWrap .candidate{grid-template-columns:minmax(0,1fr) auto;gap:12px;padding-bottom:13px}
+  .candidateWrap .candidateName{grid-column:1;grid-row:1;padding-left:39px}
+  .candidateWrap .candidateName>b{font-size:21px}
+  .candidateWrap .candidateName>small{font-size:10px}
+  .candidateWrap .scoreBox{grid-column:2;grid-row:1;min-width:65px;min-height:65px;padding:8px}
+  .candidateWrap .scoreBox b{font-size:22px}
+  .candidateWrap .priceAndOutcomes{
+    grid-column:1/-1;grid-row:2;
+    grid-template-columns:minmax(0,.9fr) minmax(0,1.3fr);gap:8px;
+  }
+  .candidateWrap .pricePill{min-height:88px;padding:10px}
+  .candidateWrap .pricePill>b{font-size:19px}
+  .candidateWrap .pricePill>small{font-size:8px}
+  .candidateWrap .priceOutcomes{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
+  .candidateWrap .priceOutcome{padding:10px 8px;gap:7px}
+  .candidateWrap .priceOutcome>span{font-size:7px;letter-spacing:.35px;overflow-wrap:anywhere}
+  .candidateWrap .priceOutcome>b{font-size:18px}
+  .candidateWrap .levels{grid-column:1/-1;grid-row:3;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;padding:11px 10px}
+  .candidateWrap .levels span{font-size:9px}
+  .candidateWrap .levels b{font-size:13px}
+  .candidateWrap .researchToggle{min-height:46px;font-size:10px}
+  .candidateWrap .recommendAction{align-items:stretch;flex-direction:column;gap:9px}
+  .candidateWrap .recommendAction button{width:100%}
+}
+@media(max-width:390px){
+  .candidateWrap{padding:12px}
+  .candidateWrap .priceAndOutcomes{grid-template-columns:1fr}
+  .candidateWrap .pricePill{min-height:74px}
+  .candidateWrap .priceOutcomes{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .candidateWrap .priceOutcome>span{font-size:7px}
+  .candidateWrap .priceOutcome>b{font-size:17px}
+  .candidateWrap .levels{padding:10px 8px}
+  .candidateWrap .levels b{font-size:12px}
+}
