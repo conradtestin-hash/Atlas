@@ -140,3 +140,58 @@ button { touch-action: manipulation; }
   .levels span { font-size: 8px; }
   .levels b { font-size: 10px; }
 }
+
+
+/* iOS/mobile page scrolling fix */
+html, body, #root {
+  min-height: 100%;
+  height: auto;
+}
+html {
+  overflow-y: auto;
+  overscroll-behavior-y: auto;
+}
+body {
+  overflow-x: hidden;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+}
+#root, .shell, .main, .content {
+  overflow-y: visible;
+}
+.shell {
+  height: auto;
+  min-height: 100vh;
+  min-height: 100svh;
+}
+.main {
+  height: auto;
+  min-height: 100vh;
+  min-height: 100svh;
+}
+@media (max-width: 600px) {
+  html, body {
+    position: static;
+    overflow-x: hidden;
+    overflow-y: auto !important;
+    -webkit-overflow-scrolling: touch;
+  }
+  #root {
+    height: auto !important;
+    min-height: 100%;
+    overflow: visible !important;
+  }
+  .shell, .main, .content {
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+  }
+  .main {
+    min-height: 100svh;
+    padding-bottom: calc(82px + env(safe-area-inset-bottom));
+  }
+  .content {
+    padding-bottom: 24px;
+  }
+}
