@@ -1,6 +1,8 @@
 import json
 import math
 import os
+import time
+import threading
 from datetime import datetime, timezone, timedelta
 from typing import Any
 
@@ -29,6 +31,11 @@ DEFAULT = {
     "universe": ["PG","XOM","JPM","TXRH","HUM","NVDA","JNJ","KO","CVX","MSFT","AAPL","AMZN","GOOGL","META","COST","WMT","LLY","ABBV","CAT","GE","HD","LOW","V","MA","BAC","GS","UNH","MRK","PEP","MCD","ORCL","CRM","ADBE","AVGO","AMD","CSCO","QCOM","TMO","NEE","COP","SLB","RTX","HON","UPS","FDX","DIS","NFLX","UBER","ABNB","PLTR","SOFI","HOOD","RKLB","IONQ"]
 }
 FACTORS = list(DEFAULT["weights"].keys())
+
+# In-process cache for completed screens; prevents repeat requests on refresh.
+_SCREEN_CACHE = {}
+_SCREEN_CACHE_LOCK = threading.Lock()
+_SCREEN_CACHE_TTL_SECONDS = 20 * 60
 
 class StrategyPayload(BaseModel):
     name: str = Field(min_length=2, max_length=80)
@@ -111,18 +118,11 @@ def score_candidate(ticker: str, hist, info: dict, strategy: dict, benchmark_ret
     relative = ret60 - (benchmark_return or 0)
     momentum_score = clamp(50 + ret20*2.0 + ret60*0.8 + (10 if price>sma20>sma50 else -10 if price<sma20<sma50 else 0))
     relative_score = clamp(50 + relative*2.5)
-    roe = info.get("returnOnEquity")
-    profit_margin = info.get("profitMargins")
-    debt_equity = info.get("debtToEquity")
-    quality_parts = []
-    if roe is not None: quality_parts.append(clamp(50 + float(roe)*200))
-    if profit_margin is not None: quality_parts.append(clamp(50 + float(profit_margin)*250))
-    if debt_equity is not None: quality_parts.append(clamp(100 - max(0, float(debt_equity)-50)*0.25))
-    quality_score = sum(quality_parts)/len(quality_parts) if quality_parts else 50.0
-    pe = info.get("forwardPE") or info.get("trailingPE")
+    # Fundamentals are not requested per ticker: Yahoo's info endpoint can
+    # trigger aggressive rate limiting. Neutral scores are used until a
+    # separately supported fundamentals provider is configured.
+    quality_score = 50.0
     valuation_score = 50.0
-    if pe and float(pe)>0:
-        valuation_score = clamp(85 - float(pe)*1.2)
     risk_score = clamp(100 - vol20*3.5 - max(0,atr_pct-3)*4)
     liquidity_score = clamp((math.log10(max(avgvol,1))-4)*25)
     factors = {
@@ -138,86 +138,162 @@ def score_candidate(ticker: str, hist, info: dict, strategy: dict, benchmark_ret
     target = entry + (entry-stop)*2.0
     reward_risk = (target-entry)/(entry-stop) if entry>stop else 0
     return {
-        "ticker":ticker,"name":str(info.get("shortName") or info.get("longName") or ticker),
+        "ticker":ticker,"name":ticker,
         "price":round(price,2),"score":round(score,1),"category":"Primary",
         "entry":round(entry,2),"stop":round(stop,2),"target":round(target,2),
         "upside_pct":round(pct_change(target,entry),2),"downside_pct":round((stop/entry-1)*100,2),
         "reward_risk":round(reward_risk,2),"shares":0,"allocation":0.0,"planned_loss":0.0,
         "factors":factors,"data_as_of":str(hist.index[-1]),
         "_avg_volume":avgvol,"_atr_pct":atr_pct,"_volatility":vol20,
-        "_sector":str(info.get("sector") or "Unknown")
+        "_sector":"Unknown"
     }
 
 def run_screen(strategy: dict):
+    cache_key = json.dumps(strategy, sort_keys=True)
+    now = time.time()
+    with _SCREEN_CACHE_LOCK:
+        cached = _SCREEN_CACHE.get(cache_key)
+        if cached and now - cached["created"] < _SCREEN_CACHE_TTL_SECONDS:
+            return json.loads(json.dumps(cached["result"]))
+
     tickers = strategy["universe"]
-    candidates=[]; warnings=[]
+    candidates, warnings = [], []
     benchmark_return = None
-    try:
-        sp = yf.download("SPY", period="4mo", interval="1d", auto_adjust=True, progress=False, threads=False)
-        sp_close = sp["Close"].dropna() if not sp.empty else []
-        if len(sp_close) > 60:
-            benchmark_return = pct_change(float(sp_close.iloc[-1]), float(sp_close.iloc[-61]))
-    except Exception:
-        benchmark_return = None
-    try:
-        for start in range(0,len(tickers),25):
-            batch=tickers[start:start+25]
-            raw=yf.download(batch,period="6mo",interval="1d",auto_adjust=True,group_by="ticker",progress=False,threads=False)
-            for ticker in batch:
-                try:
-                    if len(batch)==1:
-                        hist=raw.copy()
-                    else:
-                        if ticker not in raw.columns.get_level_values(0): continue
-                        hist=raw[ticker].dropna(how="all")
-                    if hist.empty: continue
-                    info=yf.Ticker(ticker).get_info()
-                    c=score_candidate(ticker,hist,info,strategy,benchmark_return)
-                    if c["price"]<strategy["min_price"]: continue
-                    if c["_avg_volume"]<strategy["min_avg_volume"]: continue
-                    if c["_atr_pct"]>strategy["max_atr_pct"]: continue
-                    if c["score"]<strategy["min_score"]: continue
-                    candidates.append(c)
-                except Exception:
-                    continue
-    except Exception as e:
-        raise HTTPException(status_code=502,detail=f"Market-data request failed: {str(e)[:220]}")
+    all_symbols = list(dict.fromkeys(["SPY"] + tickers))
+    histories, failed_batches = {}, []
+
+    # Fetch daily price/volume data in moderate batches, with one retry.
+    # Do not call Ticker.get_info() for each symbol.
+    for start_idx in range(0, len(all_symbols), 15):
+        batch = all_symbols[start_idx:start_idx + 15]
+        raw = None
+        for attempt in range(2):
+            try:
+                raw = yf.download(
+                    batch, period="6mo", interval="1d", auto_adjust=True,
+                    group_by="ticker", progress=False, threads=False, timeout=20
+                )
+                if raw is not None and not raw.empty:
+                    break
+            except Exception:
+                raw = None
+            if attempt == 0:
+                time.sleep(5)
+
+        if raw is None or raw.empty:
+            failed_batches.append(batch)
+            continue
+
+        for ticker in batch:
+            try:
+                if len(batch) == 1:
+                    hist = raw.copy()
+                elif hasattr(raw.columns, "nlevels") and raw.columns.nlevels > 1:
+                    if ticker not in raw.columns.get_level_values(0):
+                        continue
+                    hist = raw[ticker].dropna(how="all")
+                else:
+                    hist = raw.copy()
+                if hist is not None and not hist.empty:
+                    histories[ticker] = hist
+            except Exception:
+                continue
+
+    sp = histories.get("SPY")
+    if sp is not None:
+        try:
+            sp_close = sp["Close"].dropna()
+            if len(sp_close) > 60:
+                benchmark_return = pct_change(float(sp_close.iloc[-1]), float(sp_close.iloc[-61]))
+        except Exception:
+            benchmark_return = None
+
+    for ticker in tickers:
+        hist = histories.get(ticker)
+        if hist is None or hist.empty:
+            continue
+        try:
+            c = score_candidate(ticker, hist, {}, strategy, benchmark_return)
+            if c["price"] < strategy["min_price"]: continue
+            if c["_avg_volume"] < strategy["min_avg_volume"]: continue
+            if c["_atr_pct"] > strategy["max_atr_pct"]: continue
+            if c["score"] < strategy["min_score"]: continue
+            candidates.append(c)
+        except Exception:
+            continue
+
+    if failed_batches:
+        failed_count = sum(len(batch) for batch in failed_batches)
+        warnings.append(
+            f"Yahoo Finance did not return data for some symbols ({failed_count} symbols in failed batches). "
+            "The provider may be rate-limiting requests; wait before retrying."
+        )
     if not candidates:
-        warnings.append("No symbols qualified. Verify outbound network access, ticker symbols, market-data availability, and filters.")
-    candidates.sort(key=lambda x:x["score"],reverse=True)
-    # Diversify by sector where Yahoo supplies sector metadata; avoid >2 per sector in core picks.
-    selected=[]; sectors={}
-    for c in candidates:
-        sector=c.get("_sector","Unknown")
-        if sector=="Unknown": sector=c["ticker"]
-        if sectors.get(sector,0)>=2: continue
-        selected.append(c); sectors[sector]=sectors.get(sector,0)+1
-        if len(selected)>=strategy["primary_count"]: break
-    alternates=[c for c in candidates if c["ticker"] not in {x["ticker"] for x in selected}][:strategy["alternate_count"]]
-    # Size core positions against portfolio risk budget and capital, whole shares only.
-    risk_budget=strategy["capital"]*strategy["max_loss_pct"]/100
-    per_position=risk_budget/max(len(selected),1)
-    available=strategy["capital"]
+        warnings.append(
+            "No symbols qualified. Yahoo Finance may be rate-limiting requests, or the strategy filters may be too restrictive."
+        )
+    warnings.append(
+        "Quality and valuation scores currently use neutral defaults because per-ticker fundamentals requests are disabled to reduce rate limiting."
+    )
+
+    candidates.sort(key=lambda x: x["score"], reverse=True)
+    selected = candidates[:strategy["primary_count"]]
+    alternates = [c for c in candidates if c["ticker"] not in {x["ticker"] for x in selected}][:strategy["alternate_count"]]
+
+    risk_budget = strategy["capital"] * strategy["max_loss_pct"] / 100
+    per_position = risk_budget / max(len(selected), 1)
+    available = strategy["capital"]
     for c in selected:
-        risk_per_share=max(c["entry"]-c["stop"],0.01)
-        shares=min(int(per_position/risk_per_share),int(available/c["entry"]))
-        c["shares"]=max(0,shares)
-        c["allocation"]=round(c["shares"]*c["entry"],2)
-        c["planned_loss"]=round(c["shares"]*risk_per_share,2)
-        c["category"]="Primary"
-        available-=c["allocation"]
-    for c in alternates: c["category"]="Alternate"
-    speculative=[]
-    # No speculative recommendations by default: require a separately approved high-risk list and strategy.
-    summary={"screened":len(tickers),"qualified":len(candidates),
-             "allocated":round(sum(x["allocation"] for x in selected),2),
-             "reserve":round(max(0,strategy["capital"]-sum(x["allocation"] for x in selected)),2),
-             "planned_loss":round(sum(x["planned_loss"] for x in selected),2),
-             "target_profit":round(sum(x["shares"]*(x["target"]-x["entry"]) for x in selected),2)}
-    return {"data_status":"daily_unofficial" if candidates else "no_live_results",
-            "as_of":datetime.now(timezone.utc).isoformat(),"strategy":strategy,
-            "primary":selected,"alternates":alternates,"speculative":speculative,
-            "summary":summary,"warnings":warnings}
+        risk_per_share = max(c["entry"] - c["stop"], 0.01)
+        shares = min(int(per_position / risk_per_share), int(available / c["entry"]))
+        c["shares"] = max(0, shares)
+        c["allocation"] = round(c["shares"] * c["entry"], 2)
+        c["planned_loss"] = round(c["shares"] * risk_per_share, 2)
+        c["category"] = "Primary"
+        available -= c["allocation"]
+    for c in alternates:
+        c["category"] = "Alternate"
+
+    summary = {
+        "screened": len(tickers),
+        "qualified": len(candidates),
+        "allocated": round(sum(x["allocation"] for x in selected), 2),
+        "reserve": round(max(0, strategy["capital"] - sum(x["allocation"] for x in selected)), 2),
+        "planned_loss": round(sum(x["planned_loss"] for x in selected), 2),
+        "target_profit": round(sum(x["shares"] * (x["target"] - x["entry"]) for x in selected), 2)
+    }
+    result = {
+        "data_status": "daily_unofficial" if candidates else "no_live_results",
+        "as_of": datetime.now(timezone.utc).isoformat(),
+        "strategy": strategy,
+        "primary": selected,
+        "alternates": alternates,
+        "speculative": [],
+        "summary": summary,
+        "warnings": warnings
+    }
+    with _SCREEN_CACHE_LOCK:
+        _SCREEN_CACHE[cache_key] = {"created": time.time(), "result": json.loads(json.dumps(result))}
+    return result
+
+def empty_dashboard(strategy: dict):
+    return {
+        "data_status": "not_run",
+        "as_of": datetime.now(timezone.utc).isoformat(),
+        "strategy": strategy,
+        "primary": [],
+        "alternates": [],
+        "speculative": [],
+        "summary": {
+            "screened": len(strategy.get("universe", [])),
+            "qualified": 0,
+            "allocated": 0,
+            "reserve": strategy.get("capital", 0),
+            "planned_loss": 0,
+            "target_profit": 0
+        },
+        "warnings": ["No screen has been run yet. Select Run stock screen to request market data."]
+    }
 
 @app.get("/api/health")
 def health():
@@ -234,9 +310,15 @@ def health():
 
 @app.get("/api/dashboard")
 def dashboard():
-    version,strategy=current_strategy()
-    result=run_screen(strategy)
-    result["strategy_version"]=version
+    version, strategy = current_strategy()
+    cache_key = json.dumps(strategy, sort_keys=True)
+    with _SCREEN_CACHE_LOCK:
+        cached = _SCREEN_CACHE.get(cache_key)
+        if cached and time.time() - cached["created"] < _SCREEN_CACHE_TTL_SECONDS:
+            result = json.loads(json.dumps(cached["result"]))
+        else:
+            result = empty_dashboard(strategy)
+    result["strategy_version"] = version
     return result
 
 @app.get("/api/strategies")

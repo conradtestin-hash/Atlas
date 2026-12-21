@@ -42,3 +42,11 @@ With the included Dockerfile, Railway builds the frontend and installs the Pytho
 - Open Atlas, save a strategy version, refresh, and confirm it remains saved.
 - Run a screen and verify quote timestamps / ticker coverage.
 - Treat recommendations as research candidates only. The starter factor weights and rule-based entry/stop/target formulas are initial hypotheses and need rigorous historical testing before use with real money.
+
+
+### Market-data request reduction
+- Loading or refreshing the dashboard no longer starts a Yahoo Finance download. Use **Run stock screen** to request market data.
+- Stock prices and volume are fetched in batches of 15 symbols, with one retry for a failed batch.
+- Per-symbol `Ticker.get_info()` requests are disabled because they cause excessive Yahoo Finance requests. Quality and valuation factors use neutral scores until a separate fundamentals data source is configured.
+- A completed screen is cached in process for 20 minutes for the same strategy. The cache resets when the service restarts or redeploys.
+- Yahoo Finance can still rate-limit the service. This change reduces request volume but cannot guarantee uninterrupted data access.
