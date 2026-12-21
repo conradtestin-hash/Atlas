@@ -63,7 +63,7 @@ function App() {
       const r = await fetch(`${API}/api/dashboard`);
       if (!r.ok) throw new Error(await r.text());
       const d = await r.json(); setStrategy(d.strategy); setTickerText(d.strategy.universe.join(", "));
-      setDashboard(d); setMessage(d.data_status === "daily_unofficial" ? "Latest available daily quotes retrieved from Yahoo Finance via yfinance (unofficial; not an intraday feed)." : d.data_status === "cached_daily" ? "Screen results are using saved daily price history. Check the data warnings for any stale symbols or provider cooldown." : d.data_status === "not_run" ? "Ready to screen. Market data is requested only when you select Run stock screen." : "No usable quotes available. Check market-data warnings and provider status.");
+      setDashboard(d); setMessage(d.data_status === "daily_unofficial" ? "Latest available daily quotes retrieved from Yahoo Finance via yfinance (unofficial; not an intraday feed)." : d.data_status === "cached_daily" ? "Screen results are using saved daily price history. Check the data warnings for stale symbols or unavailable prices." : d.data_status === "not_run" ? "Ready to screen. Market data is requested only when you select Run stock screen." : "No usable quotes available. Check market-data warnings and provider status.");
     } catch(e:any) { setError(e.message || "Unable to load Atlas."); }
     finally { setLoading(false); }
   };
@@ -109,7 +109,7 @@ function App() {
       <div className="content">
         <div className="pageHead"><div><div className="eyebrow">QUANTITATIVE INVESTMENT WORKSPACE</div><h1>{tab==="Overview"?"Your market dashboard":tab}</h1><p>Transparent screening, measurable risk, and updateable strategy rules.</p></div><button className="primaryButton" onClick={screen} disabled={loading}><RefreshCw size={16}/>{loading?"Working…":"Run stock screen"}</button></div>
         <div className="notice"><span><i/> {message}</span><span>Two-month default strategy</span></div>
-        <div className="notice marketQueueNotice"><span><i/> Market data · {marketDataStatus?.cached_symbols ?? 0} symbols cached · {marketDataStatus?.queue_completed ?? 0} completed · {marketDataStatus?.queue_pending ?? 0} queued{marketDataStatus?.current_ticker ? ` · Fetching ${marketDataStatus.current_ticker}` : ""}</span><span>{marketDataStatus?.cooldown_active ? `Yahoo cooldown until ${marketDataStatus.cooldown_until ? new Date(marketDataStatus.cooldown_until).toLocaleTimeString() : "later"}` : marketDataStatus?.worker_active ? `Serial sync · one ticker every ${marketDataStatus.request_interval_seconds}s` : marketDataStatus?.queue_failed ? `${marketDataStatus.queue_failed} failed` : "Queue idle"}</span></div>
+        <div className="notice marketQueueNotice"><span><i/> Market data · {marketDataStatus?.cached_symbols ?? 0} symbols cached · {marketDataStatus?.queue_completed ?? 0} completed · {marketDataStatus?.queue_pending ?? 0} queued{marketDataStatus?.current_ticker ? ` · Fetching ${marketDataStatus.current_ticker}` : ""}</span><span>{marketDataStatus?.worker_active ? `Serial sync · one ticker every ${marketDataStatus.request_interval_seconds}s · no cooldown` : marketDataStatus?.queue_failed ? `${marketDataStatus.queue_failed} failed` : "Queue idle · no cooldown"}</span></div>
         {error&&<div className="error"><CircleAlert size={16}/>{error}</div>}
         {tab==="Overview"&&<Overview dashboard={dashboard} loading={loading} onScreen={screen}/>}
         {tab==="Strategy Settings"&&<section className="panel settings">

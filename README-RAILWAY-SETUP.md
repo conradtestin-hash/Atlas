@@ -46,11 +46,11 @@ With the included Dockerfile, Railway builds the frontend and installs the Pytho
 - Requests are spaced at least 15 seconds apart. A first-time refresh of 55–56 tickers can take roughly 14 minutes, and longer if Yahoo is slow or temporarily blocks the Railway IP. This is deliberate: reliability is prioritized over speed.
 - If a ticker already has enough saved history, Atlas requests only a small incremental date range around the latest cached day rather than redownloading a full year. If history is missing or insufficient, it requests the configured 1-year or 2-year range.
 - The queue survives application restarts in PostgreSQL/SQLite. Jobs left `in_progress` by a crashed worker are recovered after the 3-minute worker lease expires. A subsequent stock screen or Strategy Lab run wakes the worker if jobs remain.
-- On a detected Yahoo rate limit, Atlas stops immediately, records a persistent 60-minute cooldown, and leaves the current ticker queued. It does not continue testing other tickers while blocked.
-- The `/api/market-data/status` endpoint reports cache coverage, queue depth, current ticker, completed/failed jobs, last failure, and cooldown. The dashboard displays this progress and refreshes the status every 10 seconds.
+- On a detected Yahoo rate limit, Atlas stops the current worker pass and leaves that ticker queued. There is no provider-wide cooldown; the next explicit stock-screen run can retry the queued ticker. Serial request spacing remains enabled.
+- The `/api/market-data/status` endpoint reports cache coverage, queue depth, current ticker, completed/failed jobs, last failure, and queue progress. The dashboard displays this progress and refreshes the status every 10 seconds; provider cooldown is disabled.
 - Each successful cache update invalidates prior screen and Strategy Lab result caches so the next run can use newly saved data.
 - The screen request returns quickly using whatever validated history is already saved. It does not wait for the entire universe to download. Run the screen again after the queue has filled to calculate recommendations from the newly cached data.
-- The provider is unofficial and Yahoo can still block Railway's IP regardless of request pacing. A 15-second interval is a conservative throttle, not a guarantee or a published Yahoo rate limit. Do not repeatedly press Run stock screen to accelerate downloads.
+- The provider is unofficial and Yahoo can still block Railway's IP regardless of request pacing. A 15-second interval is a conservative throttle, not a guarantee or a published Yahoo rate limit. Repeated requests do not accelerate downloads; use one screen run and allow the serial queue to work. If Yahoo rate-limits a request, the worker stops until the next explicit screen run.
 - Quality and valuation factors remain neutral until a reliable fundamentals source is available. No per-ticker `.info` requests are made.
 
 

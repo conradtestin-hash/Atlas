@@ -47,7 +47,6 @@ _MARKET_DATA_LOCK = threading.Lock()
 _MARKET_DATA_WORKER_LOCK = threading.Lock()
 _MARKET_DATA_WORKER_ACTIVE = False
 _MARKET_DATA_REQUEST_INTERVAL_SECONDS = 15.0
-_PROVIDER_COOLDOWN_SECONDS = 60 * 60
 _LAST_YAHOO_REQUEST_MONOTONIC = 0.0
 
 class StrategyPayload(BaseModel):
@@ -332,22 +331,13 @@ def _save_cached_history(ticker, hist):
 
 
 def _provider_cooldown_until():
-    with engine.connect() as conn:
-        row = conn.execute(text("SELECT cooldown_until FROM market_data_provider_state WHERE provider='yahoo'")).first()
-    return float(row[0]) if row else 0.0
+    """Cooldowns are disabled by design; serial pacing remains enabled."""
+    return 0.0
 
 
 def _set_provider_cooldown(seconds, error):
-    until = time.time() + seconds
-    now_iso = datetime.now(timezone.utc).isoformat()
-    with engine.begin() as conn:
-        exists = conn.execute(text("SELECT 1 FROM market_data_provider_state WHERE provider='yahoo'")).first()
-        if exists:
-            conn.execute(text("UPDATE market_data_provider_state SET cooldown_until=:u,last_error=:e,updated_at=:d WHERE provider='yahoo'"),
-                         {"u": until, "e": str(error)[:500], "d": now_iso})
-        else:
-            conn.execute(text("INSERT INTO market_data_provider_state(provider,cooldown_until,last_error,updated_at) VALUES ('yahoo',:u,:e,:d)"),
-                         {"u": until, "e": str(error)[:500], "d": now_iso})
+    """Compatibility no-op for older call sites and persisted cooldown rows."""
+    return None
 
 
 def _queue_market_data(tickers, period, min_observations):
@@ -496,11 +486,6 @@ def _market_data_worker():
             if not job:
                 break
             ticker, period, min_observations, attempts = job
-            cooldown = _provider_cooldown_until()
-            if cooldown > time.time():
-                _update_market_data_job(ticker, "pending", "Waiting for Yahoo Finance cooldown")
-                # Leave the job durable in PostgreSQL and let a later screen restart the worker.
-                break
             wait_for = _MARKET_DATA_REQUEST_INTERVAL_SECONDS - (time.monotonic() - _LAST_YAHOO_REQUEST_MONOTONIC)
             if _LAST_YAHOO_REQUEST_MONOTONIC and wait_for > 0:
                 time.sleep(wait_for)
@@ -520,9 +505,10 @@ def _market_data_worker():
             except Exception as exc:
                 message = f"{type(exc).__name__}: {exc}"
                 if _is_yahoo_rate_limit(message):
-                    _set_provider_cooldown(_PROVIDER_COOLDOWN_SECONDS, message)
+                    # No provider-wide cooldown. Keep this ticker queued and stop this
+                    # worker pass; the next explicit screen run can retry it. Serial
+                    # request pacing still applies across worker runs in this process.
                     _update_market_data_job(ticker, "pending", message, increment_attempt=True)
-                    # Stop immediately. Do not test another ticker while Yahoo is blocking us.
                     break
                 next_attempt = int(attempts or 0) + 1
                 if next_attempt < 3:
@@ -576,18 +562,14 @@ def fetch_market_histories(tickers, period="1y", min_observations=80):
 
     if needs_refresh:
         _queue_market_data(needs_refresh, period, min_observations)
-        if _provider_cooldown_until() <= time.time():
-            _start_market_data_worker()
+        _start_market_data_worker()
 
     missing = [ticker for ticker in symbols if ticker not in histories or len(histories[ticker]) < min_observations]
     stale = [ticker for ticker in symbols if ticker in histories and (today - pd.Timestamp(histories[ticker].index.max()).normalize()).days > 4]
     warnings = []
     if needs_refresh:
         warnings.append(f"Queued {len(needs_refresh)} symbol(s) for one-at-a-time Yahoo Finance refresh. Requests are spaced {int(_MARKET_DATA_REQUEST_INTERVAL_SECONDS)} seconds apart; screening will use saved history while the queue fills.")
-    cooldown = _provider_cooldown_until()
-    if cooldown > time.time():
-        wait_mins = max(1, int((cooldown - time.time()) / 60))
-        warnings.append(f"Yahoo Finance is in a {wait_mins}-minute cooldown after rate limiting. No new requests will be sent until it expires.")
+    cooldown = 0.0
     if missing:
         warnings.append(f"Price history unavailable or too short for {len(missing)} symbol(s): {', '.join(missing[:12])}{'…' if len(missing)>12 else ''}.")
     if stale:
@@ -603,11 +585,10 @@ def fetch_market_histories(tickers, period="1y", min_observations=80):
 def run_screen(strategy: dict):
     # A user pressing Run Screen also wakes durable pending work, even if a
     # previously computed screen is still within its short result-cache window.
-    if _provider_cooldown_until() <= time.time():
-        with engine.connect() as conn:
-            pending_jobs = conn.execute(text("SELECT COUNT(*) FROM market_data_sync_queue WHERE status='pending'")).scalar() or 0
-        if pending_jobs:
-            _start_market_data_worker()
+    with engine.connect() as conn:
+        pending_jobs = conn.execute(text("SELECT COUNT(*) FROM market_data_sync_queue WHERE status='pending'")).scalar() or 0
+    if pending_jobs:
+        _start_market_data_worker()
     cache_key = json.dumps(strategy, sort_keys=True)
     now = time.time()
     with _SCREEN_CACHE_LOCK:
@@ -741,7 +722,7 @@ def health():
             "database":database_status,"ai_provider":"none",
             "market_data_provider":"yfinance_unofficial_daily",
             "market_data_cache":"persistent_database_cache",
-            "provider_cooldown_until":_provider_cooldown_until()}
+            "provider_cooldown_until":None}
 
 @app.get("/api/market-data/status")
 def market_data_status():
@@ -758,8 +739,8 @@ def market_data_status():
     cooldown = _provider_cooldown_until()
     return {"provider":"Yahoo Finance via yfinance (one ticker per request)", "cached_rows":int(count),
             "cached_symbols":int(symbols), "oldest_cached_date":oldest,
-            "latest_cached_date":latest, "cooldown_active":cooldown > time.time(),
-            "cooldown_until":datetime.fromtimestamp(cooldown, timezone.utc).isoformat() if cooldown > time.time() else None,
+            "latest_cached_date":latest, "cooldown_active":False,
+            "cooldown_until":None,
             "sync_mode":"serial_background_queue", "request_interval_seconds":int(_MARKET_DATA_REQUEST_INTERVAL_SECONDS),
             "queue_pending":int(pending), "current_ticker":active[0] if active else None,
             "queue_completed":int(completed), "queue_failed":int(failed),
