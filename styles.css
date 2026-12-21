@@ -645,3 +645,19 @@ body {
 
 @keyframes atlasRefreshSpin{to{transform:rotate(360deg)}}
 .spin{animation:atlasRefreshSpin 1s linear infinite}
+
+
+/* My Strategy refresh timestamp */
+.strategyRefreshControl{
+  display:flex;flex-direction:column;align-items:flex-end;gap:7px;
+  min-width:190px;max-width:270px;flex-shrink:0;
+}
+.strategyPriceRefreshTime{
+  display:block;color:#8295a5;font-size:9px;line-height:1.4;
+  text-align:right;font-variant-numeric:tabular-nums;
+}
+@media(max-width:760px){
+  .strategyRefreshControl{width:100%;max-width:none;min-width:0;align-items:stretch}
+  .strategyRefreshControl .secondaryButton{width:100%;justify-content:center}
+  .strategyPriceRefreshTime{text-align:center;font-size:9px}
+}

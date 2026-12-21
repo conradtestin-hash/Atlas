@@ -79,3 +79,8 @@ The Watchlist tab includes **Auto-build your universe**, which calls `GET /api/u
 - **Recommendations → Refresh Prices** queues only tickers currently visible in the ranked opportunities lists (primary, alternates, and speculative).
 - Recommendations refresh updates the current-price, quote-date, upside, and downside fields on the existing cards. It does not screen the full universe, fetch SPY, or rerank/reselect stocks.
 - Both controls use the existing serial yfinance daily-price queue (about 15 seconds between requests). The data is latest available daily data, not guaranteed intraday/live quotes.
+
+
+## My Strategy refresh timestamp
+
+The My Strategy header now shows the local date and time when the most recent on-demand price refresh completed. If a refresh is still running in the background, the completion timestamp is not advanced until a later completed refresh. The timestamp records when Atlas completed its price refresh request; it does not mean the Yahoo Finance quote itself is an intraday/live quote.
