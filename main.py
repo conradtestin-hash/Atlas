@@ -27,7 +27,7 @@ DEFAULT = {
     "max_loss_pct": 5, "target_return_pct": 5, "primary_count": 5,
     "alternate_count": 5, "speculative_cap": 300, "min_price": 5,
     "min_avg_volume": 500000, "max_atr_pct": 8, "min_score": 55,
-    "weights": {"momentum":25,"relative_strength":20,"quality":20,"valuation":15,"risk":10,"liquidity":10},
+    "weights": {"momentum":35,"relative_strength":25,"quality":0,"valuation":0,"risk":20,"liquidity":20},
     "universe": ["PG","XOM","JPM","TXRH","HUM","NVDA","JNJ","KO","CVX","MSFT","AAPL","AMZN","GOOGL","META","COST","WMT","LLY","ABBV","CAT","GE","HD","LOW","V","MA","BAC","GS","UNH","MRK","PEP","MCD","ORCL","CRM","ADBE","AVGO","AMD","CSCO","QCOM","TMO","NEE","COP","SLB","RTX","HON","UPS","FDX","DIS","NFLX","UBER","ABNB","PLTR","SOFI","HOOD","RKLB","IONQ"]
 }
 FACTORS = list(DEFAULT["weights"].keys())
@@ -36,6 +36,8 @@ FACTORS = list(DEFAULT["weights"].keys())
 _SCREEN_CACHE = {}
 _SCREEN_CACHE_LOCK = threading.Lock()
 _SCREEN_CACHE_TTL_SECONDS = 20 * 60
+_LAB_CACHE = {}
+_LAB_CACHE_TTL_SECONDS = 6 * 60 * 60
 
 class StrategyPayload(BaseModel):
     name: str = Field(min_length=2, max_length=80)
@@ -82,10 +84,30 @@ def init_db():
             id INTEGER PRIMARY KEY, strategy_version INTEGER, created_at TEXT NOT NULL,
             results TEXT NOT NULL
         )"""))
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS strategy_lab_runs (
+            id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, strategy_name TEXT NOT NULL,
+            results TEXT NOT NULL
+        )"""))
         count = conn.execute(text("SELECT COUNT(*) FROM strategies")).scalar()
         if not count:
             conn.execute(text("INSERT INTO strategies(version,name,config,created_at) VALUES (1,:n,:c,:d)"),
                          {"n": DEFAULT["name"], "c": json.dumps(DEFAULT), "d": datetime.now(timezone.utc).isoformat()})
+        else:
+            latest = conn.execute(text("SELECT version,config FROM strategies ORDER BY version DESC LIMIT 1")).first()
+            if latest:
+                try:
+                    saved = json.loads(latest[1])
+                    legacy_weights = {"momentum":25,"relative_strength":20,"quality":20,"valuation":15,"risk":10,"liquidity":10}
+                    if saved.get("weights") == legacy_weights:
+                        migrated = dict(saved)
+                        migrated["weights"] = dict(DEFAULT["weights"])
+                        new_version = int(latest[0]) + 1
+                        conn.execute(
+                            text("INSERT INTO strategies(version,name,config,created_at) VALUES (:v,:n,:c,:d)"),
+                            {"v": new_version, "n": migrated["name"], "c": json.dumps(migrated), "d": datetime.now(timezone.utc).isoformat()}
+                        )
+                except Exception:
+                    pass
 init_db()
 
 def current_strategy():
@@ -97,6 +119,47 @@ def current_strategy():
 
 def clamp(v): return max(0.0, min(100.0, float(v)))
 def pct_change(a,b): return ((a/b)-1)*100 if b else 0.0
+
+
+REGIME_WEIGHTS = {
+    "bull_trend": {"momentum": 40, "relative_strength": 30, "quality": 0, "valuation": 0, "risk": 15, "liquidity": 15},
+    "bear_trend": {"momentum": 15, "relative_strength": 15, "quality": 0, "valuation": 0, "risk": 40, "liquidity": 30},
+    "high_volatility": {"momentum": 15, "relative_strength": 15, "quality": 0, "valuation": 0, "risk": 40, "liquidity": 30},
+    "range_bound": {"momentum": 20, "relative_strength": 20, "quality": 0, "valuation": 0, "risk": 30, "liquidity": 30},
+    "unknown": {"momentum": 35, "relative_strength": 25, "quality": 0, "valuation": 0, "risk": 20, "liquidity": 20}
+}
+
+def classify_market_regime(hist):
+    try:
+        closes = hist["Close"].dropna()
+        if len(closes) < 80:
+            return {"regime": "unknown", "label": "Insufficient history", "reason": "Not enough benchmark history to classify the market.", "volatility_20d": None, "return_60d": None}
+        price = float(closes.iloc[-1])
+        sma20 = float(closes.tail(20).mean())
+        sma50 = float(closes.tail(50).mean())
+        sma100 = float(closes.tail(100).mean()) if len(closes) >= 100 else sma50
+        returns = closes.pct_change().dropna()
+        vol20 = float(returns.tail(20).std() * math.sqrt(252) * 100)
+        ret60 = pct_change(price, float(closes.iloc[-61]))
+        if vol20 >= 24:
+            regime = "high_volatility"
+            reason = f"SPY 20-day annualized volatility is {vol20:.1f}%, above the 24% stress threshold."
+        elif price > sma50 and sma50 > sma100 and ret60 > 2:
+            regime = "bull_trend"
+            reason = "SPY is above rising medium-term trend averages with positive 60-session momentum."
+        elif price < sma50 and sma50 < sma100 and ret60 < -2:
+            regime = "bear_trend"
+            reason = "SPY is below declining medium-term trend averages with negative 60-session momentum."
+        else:
+            regime = "range_bound"
+            reason = "Trend and volatility signals do not meet the bull or bear thresholds."
+        labels = {"bull_trend": "Bull trend", "bear_trend": "Bear trend", "high_volatility": "High volatility", "range_bound": "Range-bound", "unknown": "Insufficient data"}
+        return {"regime": regime, "label": labels[regime], "reason": reason, "volatility_20d": round(vol20, 2), "return_60d": round(ret60, 2), "price": round(price, 2), "sma20": round(sma20, 2), "sma50": round(sma50, 2), "sma100": round(sma100, 2)}
+    except Exception as exc:
+        return {"regime": "unknown", "label": "Unavailable", "reason": f"Could not classify benchmark: {str(exc)[:120]}", "volatility_20d": None, "return_60d": None}
+
+def weights_for_regime(regime):
+    return dict(REGIME_WEIGHTS.get(regime, REGIME_WEIGHTS["unknown"]))
 
 def score_candidate(ticker: str, hist, info: dict, strategy: dict, benchmark_return: float | None):
     closes = hist["Close"].dropna()
@@ -111,8 +174,14 @@ def score_candidate(ticker: str, hist, info: dict, strategy: dict, benchmark_ret
     ret60 = pct_change(price, prev60)
     returns = closes.pct_change().dropna()
     vol20 = float(returns.tail(20).std() * math.sqrt(252) * 100)
-    tr = (hist["High"] - hist["Low"]).dropna()
-    atr = float(tr.tail(14).mean())
+    previous_close = hist["Close"].shift(1)
+    pd = __import__("pandas")
+    true_range = pd.concat([
+        (hist["High"] - hist["Low"]).abs(),
+        (hist["High"] - previous_close).abs(),
+        (hist["Low"] - previous_close).abs()
+    ], axis=1).max(axis=1).dropna()
+    atr = float(true_range.tail(14).mean())
     atr_pct = atr / price * 100 if price else 100
     avgvol = float(volumes.tail(30).mean()) if len(volumes) else 0
     relative = ret60 - (benchmark_return or 0)
@@ -142,7 +211,7 @@ def score_candidate(ticker: str, hist, info: dict, strategy: dict, benchmark_ret
         "price":round(price,2),"score":round(score,1),"category":"Primary",
         "entry":round(entry,2),"stop":round(stop,2),"target":round(target,2),
         "upside_pct":round(pct_change(target,entry),2),"downside_pct":round((stop/entry-1)*100,2),
-        "reward_risk":round(reward_risk,2),"shares":0,"allocation":0.0,"planned_loss":0.0,
+        "reward_risk":round(reward_risk,2),"target_r_multiple":2.0,"stop_atr_multiple":1.8,"shares":0,"allocation":0.0,"planned_loss":0.0,
         "factors":factors,"data_as_of":str(hist.index[-1]),
         "_avg_volume":avgvol,"_atr_pct":atr_pct,"_volatility":vol20,
         "_sector":"Unknown"
@@ -170,7 +239,7 @@ def run_screen(strategy: dict):
         for attempt in range(2):
             try:
                 raw = yf.download(
-                    batch, period="6mo", interval="1d", auto_adjust=True,
+                    batch, period="1y", interval="1d", auto_adjust=True,
                     group_by="ticker", progress=False, threads=False, timeout=20
                 )
                 if raw is not None and not raw.empty:
@@ -200,6 +269,8 @@ def run_screen(strategy: dict):
                 continue
 
     sp = histories.get("SPY")
+    market = classify_market_regime(sp) if sp is not None else classify_market_regime(None)
+    effective_weights = weights_for_regime(market["regime"])
     if sp is not None:
         try:
             sp_close = sp["Close"].dropna()
@@ -207,13 +278,15 @@ def run_screen(strategy: dict):
                 benchmark_return = pct_change(float(sp_close.iloc[-1]), float(sp_close.iloc[-61]))
         except Exception:
             benchmark_return = None
+    effective_strategy = dict(strategy)
+    effective_strategy["weights"] = effective_weights
 
     for ticker in tickers:
         hist = histories.get(ticker)
         if hist is None or hist.empty:
             continue
         try:
-            c = score_candidate(ticker, hist, {}, strategy, benchmark_return)
+            c = score_candidate(ticker, hist, {}, effective_strategy, benchmark_return)
             if c["price"] < strategy["min_price"]: continue
             if c["_avg_volume"] < strategy["min_avg_volume"]: continue
             if c["_atr_pct"] > strategy["max_atr_pct"]: continue
@@ -266,6 +339,8 @@ def run_screen(strategy: dict):
         "data_status": "daily_unofficial" if candidates else "no_live_results",
         "as_of": datetime.now(timezone.utc).isoformat(),
         "strategy": strategy,
+        "market_regime": market,
+        "effective_weights": effective_weights,
         "primary": selected,
         "alternates": alternates,
         "speculative": [],
@@ -292,6 +367,8 @@ def empty_dashboard(strategy: dict):
             "planned_loss": 0,
             "target_profit": 0
         },
+        "market_regime": {"regime": "unknown", "label": "Not screened", "reason": "Run a screen to classify the current market."},
+        "effective_weights": weights_for_regime("unknown"),
         "warnings": ["No screen has been run yet. Select Run stock screen to request market data."]
     }
 
@@ -357,6 +434,206 @@ def screen(payload:dict[str,Any]):
                      {"id":next_id,"v":version,"d":datetime.now(timezone.utc).isoformat(),"r":json.dumps(result)})
     return result
 
+
+def portfolio_metrics(period_returns):
+    if not period_returns:
+        return {"periods": 0, "total_return_pct": None, "annualized_return_pct": None, "max_drawdown_pct": None, "win_rate_pct": None, "sharpe": None}
+    import numpy as np
+    arr = np.asarray(period_returns, dtype=float)
+    equity = np.cumprod(1.0 + arr)
+    peaks = np.maximum.accumulate(np.concatenate(([1.0], equity)))
+    drawdowns = np.concatenate(([1.0], equity)) / peaks - 1.0
+    total = float(equity[-1] - 1.0)
+    years = max(len(arr) * 21 / 252, 1 / 12)
+    annualized = (float(equity[-1]) ** (1 / years) - 1) if equity[-1] > 0 else -1.0
+    sharpe = (float(arr.mean()) / float(arr.std()) * math.sqrt(12)) if len(arr) > 1 and arr.std() > 0 else None
+    return {
+        "periods": int(len(arr)),
+        "total_return_pct": round(total * 100, 2),
+        "annualized_return_pct": round(annualized * 100, 2),
+        "max_drawdown_pct": round(float(drawdowns.min()) * 100, 2),
+        "win_rate_pct": round(float((arr > 0).mean()) * 100, 1),
+        "sharpe": round(sharpe, 2) if sharpe is not None else None
+    }
+
+@app.post("/api/strategy-lab")
+def strategy_lab(payload: dict[str, Any]):
+    try:
+        strategy = StrategyPayload(**payload.get("strategy", {})).model_dump()
+    except Exception as exc:
+        raise HTTPException(422, str(exc))
+
+    cache_key = json.dumps(strategy, sort_keys=True)
+    cached = _LAB_CACHE.get(cache_key)
+    if cached and time.time() - cached["created"] < _LAB_CACHE_TTL_SECONDS:
+        return json.loads(json.dumps(cached["result"]))
+    tickers = strategy["universe"][:100]
+    symbols = list(dict.fromkeys(["SPY"] + tickers))
+    histories = {}
+    failed_batches = 0
+    for start_idx in range(0, len(symbols), 15):
+        batch = symbols[start_idx:start_idx + 15]
+        raw = None
+        for attempt in range(2):
+            try:
+                raw = yf.download(
+                    batch, period="2y", interval="1d", auto_adjust=True,
+                    group_by="ticker", progress=False, threads=False, timeout=30
+                )
+                if raw is not None and not raw.empty:
+                    break
+            except Exception:
+                raw = None
+            if attempt == 0:
+                time.sleep(4)
+        if raw is None or raw.empty:
+            failed_batches += 1
+            continue
+        for ticker in batch:
+            try:
+                if len(batch) == 1:
+                    hist = raw.copy()
+                elif hasattr(raw.columns, "nlevels") and raw.columns.nlevels > 1:
+                    if ticker not in raw.columns.get_level_values(0):
+                        continue
+                    hist = raw[ticker].dropna(how="all")
+                else:
+                    continue
+                if hist is not None and not hist.empty:
+                    histories[ticker] = hist
+            except Exception:
+                continue
+    if failed_batches and "SPY" not in histories:
+        raise HTTPException(502, "Yahoo Finance did not return the SPY benchmark history. Try again after its rate limit clears.")
+
+    spy = histories.get("SPY")
+    if spy is None:
+        raise HTTPException(502, "SPY benchmark history is unavailable; regime-aware validation cannot run.")
+    spy_close = spy["Close"].dropna()
+    if len(spy_close) < 170:
+        raise HTTPException(502, "At least 170 daily observations are required for walk-forward validation.")
+
+    static_returns, adaptive_returns, benchmark_returns = [], [], []
+    fold_rows = []
+    # 126 sessions are reserved for feature warm-up. Each following fold
+    # evaluates the next 21 sessions, with no future data in its signal.
+    dates = spy_close.index
+    for idx in range(126, len(dates) - 21, 21):
+        signal_date = dates[idx]
+        forward_date = dates[idx + 21]
+        benchmark_forward = float(spy_close.loc[forward_date] / spy_close.loc[signal_date] - 1)
+        spy_hist = spy.loc[:signal_date]
+        regime = classify_market_regime(spy_hist)
+        adaptive_weights = weights_for_regime(regime["regime"])
+        static_picks, adaptive_picks = [], []
+
+        for ticker in tickers:
+            hist = histories.get(ticker)
+            if hist is None:
+                continue
+            hist = hist.loc[:signal_date]
+            try:
+                if len(hist) < 80:
+                    continue
+                c_static = score_candidate(ticker, hist, {}, strategy, pct_change(float(spy_close.loc[signal_date]), float(spy_close.iloc[max(0, idx-60)])))
+                adaptive_strategy = dict(strategy)
+                adaptive_strategy["weights"] = adaptive_weights
+                c_adaptive = score_candidate(ticker, hist, {}, adaptive_strategy, pct_change(float(spy_close.loc[signal_date]), float(spy_close.iloc[max(0, idx-60)])))
+                if c_static["price"] < strategy["min_price"] or c_static["_avg_volume"] < strategy["min_avg_volume"] or c_static["_atr_pct"] > strategy["max_atr_pct"]:
+                    continue
+                if c_static["score"] >= strategy["min_score"]:
+                    static_picks.append(c_static)
+                if c_adaptive["score"] >= strategy["min_score"]:
+                    adaptive_picks.append(c_adaptive)
+            except Exception:
+                continue
+
+        static_picks.sort(key=lambda x: x["score"], reverse=True)
+        adaptive_picks.sort(key=lambda x: x["score"], reverse=True)
+        static_picks = static_picks[:strategy["primary_count"]]
+        adaptive_picks = adaptive_picks[:strategy["primary_count"]]
+
+        def forward_portfolio_return(picks):
+            values = []
+            for pick in picks:
+                try:
+                    hist = histories[pick["ticker"]]["Close"].dropna()
+                    if signal_date in hist.index and forward_date in hist.index:
+                        values.append(float(hist.loc[forward_date] / hist.loc[signal_date] - 1))
+                except Exception:
+                    pass
+            return float(sum(values) / len(values)) if values else None
+
+        static_ret = forward_portfolio_return(static_picks)
+        adaptive_ret = forward_portfolio_return(adaptive_picks)
+        if static_ret is not None and adaptive_ret is not None:
+            static_returns.append(static_ret)
+            adaptive_returns.append(adaptive_ret)
+            benchmark_returns.append(benchmark_forward)
+        fold_rows.append({
+            "signal_date": str(signal_date.date()),
+            "forward_date": str(forward_date.date()),
+            "regime": regime["label"],
+            "static_picks": [x["ticker"] for x in static_picks],
+            "adaptive_picks": [x["ticker"] for x in adaptive_picks],
+            "static_return_pct": round(static_ret * 100, 2) if static_ret is not None else None,
+            "adaptive_return_pct": round(adaptive_ret * 100, 2) if adaptive_ret is not None else None,
+            "benchmark_return_pct": round(benchmark_forward * 100, 2)
+        })
+
+    if len(adaptive_returns) < 4:
+        raise HTTPException(502, "Not enough valid historical folds to produce a meaningful walk-forward comparison.")
+
+    static_metrics = portfolio_metrics(static_returns)
+    adaptive_metrics = portfolio_metrics(adaptive_returns)
+    benchmark_metrics = portfolio_metrics(benchmark_returns)
+    better = "adaptive" if (adaptive_metrics["total_return_pct"] or -999) > (static_metrics["total_return_pct"] or -999) else "static"
+    result = {
+        "method": "Rolling walk-forward: 126-session warm-up, then non-overlapping 21-session out-of-sample holding periods. Equal-weight positions, no look-ahead in signal features.",
+        "static_profile": static_metrics,
+        "adaptive_profile": adaptive_metrics,
+        "benchmark": benchmark_metrics,
+        "relative_winner": better,
+        "folds": fold_rows,
+        "warnings": [
+            *([f"{failed_batches} historical data batch(es) were unavailable; fewer symbols may have been tested."] if failed_batches else []),
+            "This is a historical model comparison, not a forecast or proof of future edge.",
+            "The simulation equal-weights selected names and holds for 21 sessions; it does not simulate intraday stop/target execution, taxes, borrow, or all real-world costs.",
+            "Yahoo Finance data is unofficial and may be incomplete or rate-limited. A fold is omitted when forward data is missing."
+        ],
+        "as_of": datetime.now(timezone.utc).isoformat()
+    }
+    with engine.begin() as conn:
+        next_id = int(conn.execute(text("SELECT COALESCE(MAX(id),0)+1 FROM strategy_lab_runs")).scalar())
+        conn.execute(
+            text("INSERT INTO strategy_lab_runs(id,created_at,strategy_name,results) VALUES (:id,:d,:n,:r)"),
+            {"id": next_id, "d": result["as_of"], "n": strategy["name"], "r": json.dumps(result)}
+        )
+    _LAB_CACHE[cache_key] = {"created": time.time(), "result": json.loads(json.dumps(result))}
+    return result
+
+@app.get("/api/strategy-lab/history")
+def strategy_lab_history():
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text("SELECT id,created_at,strategy_name,results FROM strategy_lab_runs ORDER BY id DESC LIMIT 20")
+        ).all()
+    history = []
+    for row in rows:
+        try:
+            result = json.loads(row[3])
+            history.append({
+                "id": row[0], "created_at": row[1], "strategy_name": row[2],
+                "adaptive_return_pct": result.get("adaptive_profile", {}).get("total_return_pct"),
+                "static_return_pct": result.get("static_profile", {}).get("total_return_pct"),
+                "benchmark_return_pct": result.get("benchmark", {}).get("total_return_pct"),
+                "adaptive_drawdown_pct": result.get("adaptive_profile", {}).get("max_drawdown_pct"),
+                "periods": result.get("adaptive_profile", {}).get("periods")
+            })
+        except Exception:
+            continue
+    return {"history": history}
+
 @app.post("/api/backtest")
 def backtest(payload:dict[str,Any]):
     try:
@@ -365,16 +642,33 @@ def backtest(payload:dict[str,Any]):
     # Basic historical momentum proxy: intentionally avoids pretending this is a full stop/target trade simulator.
     tickers=strategy["universe"][:100]
     returns=[]; equity=[1.0]; warnings=[]
-    for t in tickers:
+    # Batch historical data to avoid one Yahoo request per ticker.
+    for start_idx in range(0, len(tickers), 15):
+        batch=tickers[start_idx:start_idx+15]
         try:
-            hist=yf.Ticker(t).history(period="2y",interval="1d",auto_adjust=True)
-            closes=hist["Close"].dropna()
-            if len(closes)<100: continue
-            daily=closes.pct_change().dropna()
-            signal=(closes.pct_change(20)>0).shift(1).reindex(daily.index).fillna(False)
-            strat=daily[signal]
-            if len(strat): returns.extend(strat.tolist())
-        except Exception: continue
+            raw=yf.download(batch,period="2y",interval="1d",auto_adjust=True,
+                            group_by="ticker",progress=False,threads=False,timeout=25)
+        except Exception:
+            continue
+        if raw is None or raw.empty:
+            continue
+        for ticker in batch:
+            try:
+                if len(batch)==1:
+                    hist=raw.copy()
+                elif hasattr(raw.columns,"nlevels") and raw.columns.nlevels>1:
+                    if ticker not in raw.columns.get_level_values(0): continue
+                    hist=raw[ticker].dropna(how="all")
+                else:
+                    hist=raw.copy()
+                closes=hist["Close"].dropna()
+                if len(closes)<100: continue
+                daily=closes.pct_change().dropna()
+                signal=(closes.pct_change(20)>0).shift(1).reindex(daily.index).fillna(False)
+                strat=daily[signal]
+                if len(strat): returns.extend(strat.tolist())
+            except Exception:
+                continue
     if not returns:
         raise HTTPException(502,"No historical data available for this universe.")
     # Simple cross-sectional proxy statistics; not equivalent to portfolio-level execution simulation.

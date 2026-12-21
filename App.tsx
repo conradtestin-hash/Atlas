@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   Activity, BarChart3, Bookmark, Check, ChevronDown, CircleAlert, LayoutDashboard,
-  Database, RefreshCw, Save, ShieldCheck, SlidersHorizontal, TrendingUp
+  Database, FlaskConical, RefreshCw, Save, ShieldCheck, SlidersHorizontal, TrendingUp
 } from 'lucide-react';
 
 type Strategy = {
@@ -17,10 +17,15 @@ type Candidate = {
   downside_pct: number; reward_risk: number; shares: number; allocation: number;
   planned_loss: number; factors: Record<string, number>; data_as_of: string;
 };
+type LabMetrics = { periods:number; total_return_pct:number|null; annualized_return_pct:number|null; max_drawdown_pct:number|null; win_rate_pct:number|null; sharpe:number|null };
+type StrategyLabResult = { method:string; static_profile:LabMetrics; adaptive_profile:LabMetrics; benchmark:LabMetrics; relative_winner:string; folds:any[]; warnings:string[]; as_of:string };
+type LabHistory = { id:number; created_at:string; strategy_name:string; adaptive_return_pct:number|null; static_return_pct:number|null; benchmark_return_pct:number|null; adaptive_drawdown_pct:number|null; periods:number|null };
 type Dashboard = {
   data_status: string; as_of: string; strategy: Strategy;
   primary: Candidate[]; alternates: Candidate[]; speculative: Candidate[];
   summary: { screened: number; qualified: number; allocated: number; reserve: number; planned_loss: number; target_profit: number };
+  market_regime?: { regime: string; label: string; reason: string; volatility_20d?: number|null; return_60d?: number|null };
+  effective_weights?: Record<string, number>;
   warnings: string[];
 };
 const API = (import.meta as any).env?.VITE_API_URL || "";
@@ -29,7 +34,7 @@ const defaultStrategy: Strategy = {
   max_loss_pct: 5, target_return_pct: 5, primary_count: 5,
   alternate_count: 5, speculative_cap: 300, min_price: 5,
   min_avg_volume: 500000, max_atr_pct: 8, min_score: 55,
-  weights: { momentum: 25, relative_strength: 20, quality: 20, valuation: 15, risk: 10, liquidity: 10 },
+  weights: { momentum: 35, relative_strength: 25, quality: 0, valuation: 0, risk: 20, liquidity: 20 },
   universe: ["PG","XOM","JPM","TXRH","HUM","NVDA","JNJ","KO","CVX","MSFT","AAPL","AMZN","GOOGL","META","COST","WMT","LLY","ABBV","CAT","GE","HD","LOW","V","MA","BAC","GS","UNH","MRK","PEP","MCD","ORCL","CRM","ADBE","AVGO","AMD","CSCO","QCOM","TMO","NEE","COP","SLB","RTX","HON","UPS","FDX","DIS","NFLX","UBER","ABNB","PLTR","SOFI","HOOD","RKLB","IONQ"]
 };
 const money = (n:number) => n.toLocaleString("en-US",{style:"currency",currency:"USD",maximumFractionDigits:2});
@@ -45,6 +50,8 @@ function App() {
   const [saved,setSaved] = useState(false);
   const [versions,setVersions] = useState<any[]>([]);
   const [backtest,setBacktest] = useState<any>(null);
+  const [strategyLab,setStrategyLab] = useState<StrategyLabResult|null>(null);
+  const [labHistory,setLabHistory] = useState<LabHistory[]>([]);
   const [error,setError] = useState("");
 
   const load = async () => {
@@ -60,7 +67,9 @@ function App() {
   const screen = async () => {
     setLoading(true); setError("");
     try {
-      const r = await fetch(`${API}/api/screen`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy})});
+      const requestStrategy={...strategy,universe:tickerText.split(/[\s,;]+/).map(x=>x.trim().toUpperCase()).filter(Boolean)};
+      setStrategy(requestStrategy);
+      const r = await fetch(`${API}/api/screen`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy:requestStrategy})});
       const d = await r.json(); if(!r.ok) throw new Error(d.detail || "Screen failed.");
       setDashboard(d); setMessage(`Screen complete · ${d.summary.screened} symbols checked · ${d.summary.qualified} qualified.`);
     } catch(e:any) { setError(e.message || "Screen failed."); }
@@ -76,10 +85,13 @@ function App() {
   };
   const getVersions=async()=>{try{const r=await fetch(`${API}/api/strategies`);const d=await r.json();setVersions(d.versions||[]);}catch{}};
   const runBacktest=async()=>{setLoading(true);setError("");try{const r=await fetch(`${API}/api/backtest`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy})});const d=await r.json();if(!r.ok)throw new Error(d.detail||"Backtest failed.");setBacktest(d);}catch(e:any){setError(e.message||"Backtest failed.");}finally{setLoading(false);}};
-  useEffect(()=>{load();getVersions();},[]);
-  const nav=[["Overview",LayoutDashboard],["Strategy Settings",SlidersHorizontal],["Backtesting",BarChart3],["Watchlist",Bookmark]] as const;
+  const getLabHistory=async()=>{try{const r=await fetch(`${API}/api/strategy-lab/history`);const d=await r.json();setLabHistory(d.history||[]);}catch{}};
+  const runStrategyLab=async()=>{setLoading(true);setError("");try{const requestStrategy={...strategy,universe:tickerText.split(/[\s,;]+/).map(x=>x.trim().toUpperCase()).filter(Boolean)};setStrategy(requestStrategy);const r=await fetch(`${API}/api/strategy-lab`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy:requestStrategy})});const d=await r.json();if(!r.ok)throw new Error(d.detail||"Walk-forward validation failed.");setStrategyLab(d);await getLabHistory();}catch(e:any){setError(e.message||"Walk-forward validation failed.");}finally{setLoading(false);}};
+  useEffect(()=>{load();getVersions();getLabHistory();},[]);
+  const nav=[["Overview",LayoutDashboard],["Strategy Settings",SlidersHorizontal],["Backtesting",BarChart3],["Strategy Lab",FlaskConical],["Watchlist",Bookmark]] as const;
   const update=(key:keyof Strategy,value:any)=>{setStrategy(s=>({...s,[key]:value}));setSaved(false);};
   const updateWeight=(key:string,value:number)=>{setStrategy(s=>({...s,weights:{...s.weights,[key]:value}}));setSaved(false);};
+  const applyAutoWeights=()=>{setStrategy(s=>({...s,weights:{momentum:35,relative_strength:25,quality:0,valuation:0,risk:20,liquidity:20}}));setSaved(false);setMessage("Applied Atlas balanced-momentum weighting profile. Save a new strategy version to keep it.");};
   const totalWeight=Object.values(strategy.weights).reduce((a,b)=>a+b,0);
   return <div className="shell">
     <aside className="sidebar">
@@ -112,15 +124,35 @@ function App() {
             <Field label="Minimum average daily volume"><input type="number" min="0" step="100000" value={strategy.min_avg_volume} onChange={e=>update("min_avg_volume",+e.target.value)}/></Field>
             <Field label="Maximum ATR / price (%)"><input type="number" min="1" max="50" step=".5" value={strategy.max_atr_pct} onChange={e=>update("max_atr_pct",+e.target.value)}/></Field>
           </div>
-          <div className="subsection"><h3>Scoring weights</h3><p>Weights must total 100%. Each factor is normalized to a 0–100 score.</p>
+          <div className="subsection"><div className="weightHeading"><div><h3>Scoring weights</h3><p>These are baseline weights. Each stock screen automatically switches to a regime-specific profile based on SPY trend and volatility.</p></div><button className="secondaryButton small" onClick={applyAutoWeights}>Apply auto weights</button></div><p className="weightExplanation">Atlas profile: 35% momentum, 25% relative strength, 20% risk, 20% liquidity. Quality and valuation are set to 0% until a reliable fundamentals feed is connected.</p>
             {Object.entries(strategy.weights).map(([k,v])=><div className="weightRow" key={k}><label>{k.replace("_"," ")}</label><input type="range" min="0" max="60" value={v} onChange={e=>updateWeight(k,+e.target.value)}/><b>{v}%</b></div>)}
             <div className={`weightTotal ${totalWeight===100?"ok":"bad"}`}>Total weight: {totalWeight}% {totalWeight===100?"✓":"— must equal 100%"}</div>
           </div>
-          <div className="subsection"><h3>Stock universe</h3><p>Comma- or line-separated ticker symbols. Import a larger US-listed universe here as a CSV-derived list.</p><textarea rows={5} value={tickerText} onChange={e=>{setTickerText(e.target.value);setSaved(false)}}/></div>
+          <div className="subsection"><h3>Stock universe</h3><p>Add symbols you want Atlas to evaluate. Run stock screen to calculate a proposed entry, ATR-based stop, and 2:1 reward-to-risk target for each qualifying ticker. These are research levels, not orders.</p><textarea rows={5} value={tickerText} onChange={e=>{setTickerText(e.target.value);setSaved(false)}}/></div>
           <div className="settingsActions"><button className="secondaryButton" onClick={()=>{setStrategy(defaultStrategy);setTickerText(defaultStrategy.universe.join(", "));setSaved(false)}}>Reset defaults</button><button className="primaryButton" disabled={totalWeight!==100} onClick={saveStrategy}><Save size={16}/>Save new strategy version</button></div>
           <div className="subsection"><h3>Saved strategy versions</h3>{versions.length?versions.map(v=><div className="versionRow" key={v.version}><span><b>v{v.version} · {v.name}</b><small>{new Date(v.created_at).toLocaleString()}</small></span><button className="secondaryButton small" onClick={async()=>{const r=await fetch(`${API}/api/strategies/${v.version}`);const d=await r.json();setStrategy(d.strategy);setTickerText(d.strategy.universe.join(", "));setSaved(true)}}>Load</button></div>):<p className="muted">No saved versions yet.</p>}</div>
         </section>}
         {tab==="Backtesting"&&<section className="panel settings"><div className="sectionTitle"><div><div className="eyebrow">HISTORICAL VALIDATION</div><h2>Test the current strategy</h2><p>Uses the selected ticker universe and available historical price data. Results are historical simulations, not forecasts.</p></div></div><button className="primaryButton" onClick={runBacktest} disabled={loading}><BarChart3 size={16}/>Run 2-year backtest</button>{backtest&&<div className="backtestResults"><div className="metricsGrid"><Metric label="TRADES SIMULATED" value={backtest.trades} /><Metric label="WIN RATE" value={`${backtest.win_rate}%`}/><Metric label="AVERAGE RETURN" value={`${backtest.average_return}%`}/><Metric label="MAX DRAWDOWN" value={`${backtest.max_drawdown}%`}/></div><p>{backtest.note}</p><p className="muted">Backtest assumes end-of-day signals, next-session execution, configured stop/target rules, and excludes taxes. Slippage/fees are parameterized estimates.</p></div>}</section>}
+        {tab==="Strategy Lab"&&<section className="panel settings">
+          <div className="sectionTitle"><div><div className="eyebrow">OUT-OF-SAMPLE VALIDATION</div><h2>Adaptive strategy lab</h2><p>Compares fixed weights against market-regime-aware weights using rolling historical test windows.</p></div><FlaskConical size={19}/></div>
+          <p className="muted">The test reserves 126 sessions for signal warm-up, then evaluates non-overlapping 21-session periods. No future data is used to calculate each period's signal.</p>
+          <button className="primaryButton" onClick={runStrategyLab} disabled={loading}><FlaskConical size={16}/>{loading?"Testing…":"Run walk-forward comparison"}</button>
+          {strategyLab&&<div className="backtestResults">
+            <div className="metricsGrid">
+              <Metric label="ADAPTIVE TOTAL RETURN" value={strategyLab.adaptive_profile.total_return_pct===null?"N/A":pct(strategyLab.adaptive_profile.total_return_pct)}/>
+              <Metric label="FIXED TOTAL RETURN" value={strategyLab.static_profile.total_return_pct===null?"N/A":pct(strategyLab.static_profile.total_return_pct)}/>
+              <Metric label="ADAPTIVE MAX DRAWDOWN" value={strategyLab.adaptive_profile.max_drawdown_pct===null?"N/A":pct(strategyLab.adaptive_profile.max_drawdown_pct)}/>
+              <Metric label="ADAPTIVE WIN RATE" value={strategyLab.adaptive_profile.win_rate_pct===null?"N/A":`${strategyLab.adaptive_profile.win_rate_pct}%`}/>
+            </div>
+            <div className="riskLine"><span>SPY benchmark total return</span><b>{strategyLab.benchmark.total_return_pct===null?"N/A":pct(strategyLab.benchmark.total_return_pct)}</b></div>
+            <div className="riskLine"><span>Walk-forward periods</span><b>{strategyLab.adaptive_profile.periods}</b></div>
+            <div className="riskLine"><span>Higher historical return in this test</span><b>{strategyLab.relative_winner==="adaptive"?"Adaptive profile":"Fixed profile"}</b></div>
+            <p>{strategyLab.method}</p>
+            <div className="subsection"><h3>Recent validation windows</h3>{strategyLab.folds.slice(-6).reverse().map((f:any)=><div className="versionRow" key={f.signal_date}><span><b>{f.signal_date} · {f.regime}</b><small>Adaptive {f.adaptive_return_pct===null?"N/A":pct(f.adaptive_return_pct)} · Fixed {f.static_return_pct===null?"N/A":pct(f.static_return_pct)} · SPY {pct(f.benchmark_return_pct)}</small></span></div>)}</div>
+            {strategyLab.warnings.map((w,i)=><p className="muted" key={i}>{w}</p>)}
+          </div>}
+          <div className="subsection"><h3>Saved validation history</h3>{labHistory.length?labHistory.map(h=><div className="versionRow" key={h.id}><span><b>{new Date(h.created_at).toLocaleDateString()} · {h.strategy_name}</b><small>Adaptive {h.adaptive_return_pct===null?"N/A":pct(h.adaptive_return_pct)} · Fixed {h.static_return_pct===null?"N/A":pct(h.static_return_pct)} · SPY {h.benchmark_return_pct===null?"N/A":pct(h.benchmark_return_pct)} · {h.periods??"—"} periods</small></span></div>):<p className="muted">No saved validation runs yet.</p>}</div>
+        </section>}
         {tab==="Watchlist"&&<section className="panel settings"><div className="sectionTitle"><div><div className="eyebrow">TRACKED SYMBOLS</div><h2>Your screening universe</h2><p>Manage the tickers evaluated by the quantitative engine in Strategy Settings.</p></div></div><div className="tickerCloud">{strategy.universe.map(t=><span key={t}>{t}</span>)}</div><button className="secondaryButton" onClick={()=>setTab("Strategy Settings")}>Edit universe</button></section>}
         <footer><span>ATLAS <b>v0.2.0</b></span><span>Market data: Yahoo Finance via yfinance · daily, unofficial feed</span><span>Informational research only · no automated trading</span></footer>
       </div>
@@ -139,6 +171,7 @@ function Overview({dashboard,loading,onScreen}:{dashboard:Dashboard|null;loading
       <Metric label="MODEL CAPITAL ALLOCATED" value={money(dashboard.summary.allocated)}/>
       <Metric label="CASH RESERVE" value={money(dashboard.summary.reserve)}/>
     </div>
+    {dashboard.market_regime&&<section className="panel regimePanel"><div className="sectionTitle"><div><div className="eyebrow">MARKET CONDITIONS</div><h2>{dashboard.market_regime.label}</h2><p>{dashboard.market_regime.reason}</p></div><span className="regimeTag">{dashboard.market_regime.regime.replace("_"," ")}</span></div><div className="riskLine"><span>Active scoring weights</span><b>{dashboard.effective_weights?`Momentum ${dashboard.effective_weights.momentum}% · Relative ${dashboard.effective_weights.relative_strength}% · Risk ${dashboard.effective_weights.risk}% · Liquidity ${dashboard.effective_weights.liquidity}%`:"Run a screen to calculate"}</b></div>{dashboard.market_regime.volatility_20d!==undefined&&dashboard.market_regime.volatility_20d!==null&&<div className="riskLine"><span>SPY 20-day annualized volatility</span><b>{dashboard.market_regime.volatility_20d}%</b></div>}</section>}
     <div className="overviewGrid">
       <section className="panel"><div className="sectionTitle"><div><div className="eyebrow">TOP RANKED</div><h2>Primary opportunities</h2><p>Sorted by transparent quantitative score.</p></div><TrendingUp size={18}/></div>
         <div className="candidateList">{dashboard.primary.map((c,i)=><CandidateRow key={c.ticker} c={c} rank={i+1}/>)}</div>

@@ -195,3 +195,14 @@ body {
     padding-bottom: 24px;
   }
 }
+
+.weightHeading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.weightHeading h3{font:650 13px Manrope;margin:0 0 5px}
+.weightHeading p{font-size:9px;color:#8292a3;margin:0 0 14px}
+.weightExplanation{font-size:10px!important;line-height:1.5;color:#a6b7c5!important;padding:10px 12px;background:#101e28;border:1px solid #263845;border-radius:7px}
+@media(max-width:600px){.weightHeading{flex-direction:column}.weightHeading .secondaryButton{width:100%}.weightExplanation{font-size:10px!important}}
+
+.regimePanel{border-color:#2b3d49;background:linear-gradient(135deg,#101e28,#0e1721)}
+.regimeTag{display:inline-flex;align-items:center;padding:7px 10px;border-radius:7px;background:#18342e;color:#79d8b6;border:1px solid #285342;font-size:9px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;white-space:nowrap}
+.regimePanel .riskLine b{font-size:10px;text-align:right;max-width:72%;line-height:1.5}
+@media(max-width:600px){.regimePanel .sectionTitle{flex-direction:column}.regimePanel .riskLine{align-items:flex-start}.regimePanel .riskLine b{max-width:62%;font-size:9px}.sidebar nav{grid-template-columns:repeat(5,minmax(0,1fr))}.navItem,.navItem.active,.navItem:not(.active){white-space:normal;text-align:center;font-size:8px;line-height:1.05;padding-left:1px;padding-right:1px}}

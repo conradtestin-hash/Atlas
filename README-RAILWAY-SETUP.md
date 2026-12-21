@@ -50,3 +50,26 @@ With the included Dockerfile, Railway builds the frontend and installs the Pytho
 - Per-symbol `Ticker.get_info()` requests are disabled because they cause excessive Yahoo Finance requests. Quality and valuation factors use neutral scores until a separate fundamentals data source is configured.
 - A completed screen is cached in process for 20 minutes for the same strategy. The cache resets when the service restarts or redeploys.
 - Yahoo Finance can still rate-limit the service. This change reduces request volume but cannot guarantee uninterrupted data access.
+
+
+### Atlas default scoring profile and target levels
+- The built-in balanced-momentum profile is 35% momentum, 25% relative strength, 20% risk, and 20% liquidity. Quality and valuation are 0% until a dependable fundamentals source is configured; neutral placeholder fundamentals should not influence rankings.
+- In Strategy Settings, **Apply auto weights** applies this profile to the current draft. Save a new strategy version to persist it. Existing saved strategies are not silently overwritten.
+- Each qualifying ticker receives a proposed pullback entry reference, a stop at 1.8 times 14-day average true range below entry, and a target at 2 times the entry-to-stop distance. ATR uses true range including overnight gaps.
+- These are rule-based research levels, not orders or guaranteed fills. A ticker must be included in the universe and the user must run the stock screen to calculate levels.
+- Backtest history is downloaded in batches to reduce per-ticker requests. The current backtest remains a preliminary momentum diagnostic, not a validated portfolio-level simulation. Do not treat it as evidence of expected future returns.
+- The recommended weights are a transparent starting profile, not empirically optimized or guaranteed to maximize returns. Proper optimization requires walk-forward/out-of-sample testing, realistic fees/slippage, and protection against overfitting.
+
+
+### Adaptive market regime and strategy validation
+- Atlas classifies the broad market using SPY price trend, 50/100-session moving averages, 60-session return, and 20-session realized volatility.
+- Regime profiles automatically adjust the screening weights: bull trend favors momentum/relative strength; bear and high-volatility regimes favor risk/liquidity; range-bound regimes use a more balanced defensive profile.
+- The Overview shows the detected regime and active weights after a stock screen.
+- Strategy Lab compares the saved fixed-weight profile with the regime-adaptive profile using rolling out-of-sample windows: 126 sessions of warm-up followed by non-overlapping 21-session holding periods. It also reports SPY benchmark performance.
+- The walk-forward comparison downloads historical prices in batches. It may take a while and Yahoo Finance can still rate-limit it.
+- This is a historical model comparison, not an optimizer trained on future returns. No guarantee of higher future performance. The simulation equal-weights selected stocks and does not yet model intraday stop/target execution, taxes, borrowing, or all transaction costs.
+- The Atlas Market Watch ChatGPT task separately checks market context and meaningful watchlist changes on weekdays. It cannot read Atlas's private Railway database; it uses available public market information and only reports levels when grounded in a current Atlas screen or user-supplied levels.
+
+
+### Monitoring setup
+A ChatGPT task named **Atlas Market Watch** has been enabled for weekdays at 7:00 AM Central. It checks the public Atlas dashboard and saved Strategy Lab history endpoints when available, then reviews market regime and meaningful watchlist changes. It reports only material developments. The task cannot place trades.
