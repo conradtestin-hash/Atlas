@@ -1141,6 +1141,52 @@ def market_data_status():
             "worker_active":bool(_MARKET_DATA_WORKER_ACTIVE),
             "cache_storage":"DATABASE_URL (PostgreSQL on Railway recommended)"}
 
+
+@app.post("/api/market-data/refresh-prices")
+def refresh_prices(payload: dict[str, Any]):
+    """Explicitly queue a fresh daily-price download for the requested tickers."""
+    raw = payload.get("tickers") or []
+    if not isinstance(raw, list):
+        raise HTTPException(422, "Tickers must be a list.")
+    tickers = list(dict.fromkeys(str(t).strip().upper() for t in raw if str(t).strip()))
+    if not tickers:
+        raise HTTPException(422, "At least one ticker is required.")
+    if len(tickers) > 500:
+        raise HTTPException(422, "Refresh up to 500 tickers at a time.")
+    if any(not t.replace("-", "").replace(".", "").isalnum() for t in tickers):
+        raise HTTPException(422, "One or more ticker symbols are invalid.")
+    _queue_market_data(tickers, "1y", 80)
+    _start_market_data_worker()
+    with engine.connect() as conn:
+        rows = conn.execute(text(
+            "SELECT ticker,status,last_error FROM market_data_sync_queue WHERE ticker IN (" +
+            ",".join(f":t{i}" for i in range(len(tickers))) + ")"
+        ), {f"t{i}": t for i, t in enumerate(tickers)}).all()
+    states = {r[0]: {"status": r[1], "error": r[2]} for r in rows}
+    return {"tickers": tickers, "states": states, "request_interval_seconds": int(_MARKET_DATA_REQUEST_INTERVAL_SECONDS),
+            "message": "Latest available daily prices queued. Yahoo Finance data is not intraday."}
+
+
+@app.get("/api/market-data/refresh-prices/status")
+def refresh_prices_status(tickers: str):
+    symbols = list(dict.fromkeys(t.strip().upper() for t in tickers.split(",") if t.strip()))
+    if not symbols:
+        raise HTTPException(422, "At least one ticker is required.")
+    if len(symbols) > 500:
+        raise HTTPException(422, "Refresh status supports up to 500 tickers.")
+    params = {f"t{i}": t for i, t in enumerate(symbols)}
+    placeholders = ",".join(f":t{i}" for i in range(len(symbols)))
+    with engine.connect() as conn:
+        rows = conn.execute(text(
+            f"SELECT ticker,status,last_error FROM market_data_sync_queue WHERE ticker IN ({placeholders})"
+        ), params).all()
+    states = {r[0]: {"status": r[1], "error": r[2]} for r in rows}
+    pending = [t for t in symbols if states.get(t, {}).get("status") in ("pending", "in_progress")]
+    failed = [t for t in symbols if states.get(t, {}).get("status") == "failed"]
+    done = [t for t in symbols if states.get(t, {}).get("status") == "done"]
+    return {"states": states, "pending": pending, "failed": failed, "done": done,
+            "complete": not pending, "request_interval_seconds": int(_MARKET_DATA_REQUEST_INTERVAL_SECONDS)}
+
 @app.get("/api/strategy/stocks")
 def get_strategy_stocks():
     with engine.connect() as conn:

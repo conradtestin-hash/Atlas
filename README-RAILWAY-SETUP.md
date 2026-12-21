@@ -63,3 +63,11 @@ The Watchlist tab includes **Auto-build your universe**, which calls `GET /api/u
 - Recommendations are recalculated on page initial load and on an explicit manual refresh. Moving between workspace tabs does not trigger a screen or market-data refresh.
 - My Strategy positions and purchase records are fetched on page initial load and remain in client state while moving between tabs.
 - Each stock exposes its purchase records with date, whole shares, purchase price, and total. The row-level Sell action opens a sale form; Remove reverses that purchase and restores cash when the transaction history permits. A purchase with dependent later sales cannot be removed, to preserve ledger integrity.
+
+
+## On-demand price refresh
+
+- My Strategy includes a **Refresh Prices** button. It queues the tickers currently in My Strategy and updates the displayed current prices, market values, and unrealized P/L as each download completes.
+- The Recommendations **Refresh** button queues SPY plus the strategy universe, waits for the serial market-data queue to finish (up to 20 minutes), then rebuilds the ranked opportunities using the refreshed cached prices.
+- Yahoo Finance requests remain serialized with the existing 15-second spacing. Refresh completion depends on Yahoo availability and may report failed tickers.
+- Price data comes from yfinance daily bars and is the latest available daily close, not a guaranteed real-time/intraday quote. Outside market hours or when Yahoo has not published a new daily bar, the displayed price may remain unchanged.

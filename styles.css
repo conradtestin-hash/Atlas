@@ -642,3 +642,6 @@ body {
   .candidateWrap .levels{padding:10px 7px}
   .candidateWrap .levels b{font-size:11px}
 }
+
+@keyframes atlasRefreshSpin{to{transform:rotate(360deg)}}
+.spin{animation:atlasRefreshSpin 1s linear infinite}

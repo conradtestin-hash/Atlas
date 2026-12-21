@@ -53,6 +53,7 @@ function App() {
   const [strategy,setStrategy] = useState<Strategy>(defaultStrategy);
   const [dashboard,setDashboard] = useState<Dashboard|null>(null);
   const [loading,setLoading] = useState(false);
+  const [priceRefreshing,setPriceRefreshing] = useState(false);
   const [message,setMessage] = useState("Connect market data to run a current screen.");
   const [tickerText,setTickerText] = useState(defaultStrategy.universe.join(", "));
   const [saved,setSaved] = useState(false);
@@ -76,6 +77,34 @@ function App() {
   const [universeSearch,setUniverseSearch] = useState("");
   const refreshCash = async()=>{try{const r=await fetch(`${API}/api/cash`);if(r.ok)setCash(await r.json());}catch{}};
   const refreshSelected = async()=>{try{const r=await fetch(`${API}/api/strategy/stocks`);if(r.ok){const d=await r.json();setSelectedStocks(d.stocks||[]);}}catch{}};
+  const requestPriceRefresh = async(tickers:string[], onProgress?:(message:string)=>void)=>{
+    const symbols=[...new Set(tickers.map(t=>t.trim().toUpperCase()).filter(Boolean))];
+    if(!symbols.length) return {failed:[],timedOut:false};
+    const start=await fetch(`${API}/api/market-data/refresh-prices`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({tickers:symbols})});
+    const startData=await start.json(); if(!start.ok) throw new Error(startData.detail||"Could not queue price refresh.");
+    onProgress?.(`Price refresh queued for ${symbols.length} ticker(s). Downloads run one at a time, about 15 seconds apart.`);
+    for(let attempt=0;attempt<80;attempt++){
+      await new Promise(resolve=>window.setTimeout(resolve,15000));
+      const status=await fetch(`${API}/api/market-data/refresh-prices/status?tickers=${encodeURIComponent(symbols.join(","))}`);
+      if(!status.ok) throw new Error("Could not check price refresh status.");
+      const state=await status.json();
+      await refreshSelected();
+      if(state.complete) return {failed:state.failed||[],timedOut:false};
+      onProgress?.(`Refreshing prices · ${state.done?.length||0}/${symbols.length} complete · ${state.pending?.length||0} remaining.`);
+    }
+    return {failed:[],timedOut:true};
+  };
+  const refreshStrategyPrices=async()=>{
+    if(priceRefreshing||!selectedStocks.length)return;
+    setPriceRefreshing(true);setError("");
+    try{
+      const result=await requestPriceRefresh(selectedStocks.map(x=>x.ticker),setMessage);
+      await refreshSelected();
+      setMessage(result.timedOut?"Price refresh is still running in the background; some quotes may update shortly.":result.failed.length?`Price refresh finished with ${result.failed.length} failed ticker(s). Other available prices were updated.`:"Strategy prices refreshed using the latest available daily data.");
+      await refreshMarketDataStatus();
+    }catch(e:any){setError(e.message||"Price refresh failed.");}
+    finally{setPriceRefreshing(false);}
+  };
   const addToStrategy = async(c:Candidate)=>{try{const r=await fetch(`${API}/api/strategy/stocks`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({ticker:c.ticker,recommendation:c})});if(!r.ok)throw new Error(await r.text());const d=await r.json();setSelectedStocks(d.stocks||[]);setMessage(`${c.ticker} added to My Strategy.`);}catch(e:any){setError(e.message||"Could not add stock.");}};
   const removeFromStrategy = async(ticker:string)=>{try{const r=await fetch(`${API}/api/strategy/stocks/${ticker}`,{method:"DELETE"});if(r.ok){const d=await r.json();setSelectedStocks(d.stocks||[]);}}catch{}};
   const recordPurchase = async(ticker:string,shares:number,price:number)=>{const r=await fetch(`${API}/api/strategy/purchase`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({ticker,shares,price})});const d=await r.json();if(!r.ok)throw new Error(d.detail||"Purchase could not be recorded.");setSelectedStocks(d.stocks||[]);setCash(d.cash);setMessage(`${ticker} purchase recorded · ${shares} shares at ${money(price)}.`);};
@@ -115,9 +144,18 @@ function App() {
     try {
       const requestStrategy={...strategy,universe:tickerText.split(/[\s,;]+/).map(x=>x.trim().toUpperCase()).filter(Boolean)};
       setStrategy(requestStrategy);
+      const tickers=[...new Set(["SPY",...requestStrategy.universe])];
+      if(tickers.length<=500){
+        const result=await requestPriceRefresh(tickers,msg=>setMessage(`Recommendations: ${msg}`));
+        if(result.timedOut)setMessage("Price refresh is continuing in the background; screening with the latest cached prices.");
+        else if(result.failed.length)setMessage(`Price refresh completed with ${result.failed.length} failed ticker(s); screening available data.`);
+      }else{
+        setMessage("Refreshing the first 500 universe symbols; remaining symbols will update through the normal market-data queue.");
+        await fetch(`${API}/api/market-data/refresh-prices`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({tickers:tickers.slice(0,500)})});
+      }
       const r = await fetch(`${API}/api/screen`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy:requestStrategy,force_refresh:true})});
       const d = await r.json(); if(!r.ok) throw new Error(d.detail || "Screen failed.");
-      setDashboard(d); setMessage(`Screen complete · ${d.summary.screened} symbols checked · ${d.summary.qualified} qualified.`); await refreshMarketDataStatus();
+      setDashboard(d); setMessage(`Recommendations refreshed · ${d.summary.screened} symbols checked · ${d.summary.qualified} qualified. Prices use latest available daily data.`); await refreshMarketDataStatus();
     } catch(e:any) { setError(e.message || "Screen failed."); }
     finally { setLoading(false); }
   };
@@ -154,7 +192,7 @@ function App() {
         <div className="notice marketQueueNotice"><span><i/> Market data · {marketDataStatus?.cached_symbols ?? 0} symbols cached · {marketDataStatus?.queue_completed ?? 0} completed · {marketDataStatus?.queue_pending ?? 0} queued{marketDataStatus?.current_ticker ? ` · Fetching ${marketDataStatus.current_ticker}` : ""}</span><span>{marketDataStatus?.worker_active ? `Serial sync · one ticker every ${marketDataStatus.request_interval_seconds}s · no cooldown` : marketDataStatus?.queue_failed ? `${marketDataStatus.queue_failed} failed` : "Queue idle · no cooldown"}</span></div>
         {error&&<div className="error"><CircleAlert size={16}/>{error}</div>}
         {tab==="Recommendations"&&<Recommendations dashboard={dashboard} loading={loading} onRefresh={screen} selected={selectedStocks} onAdd={addToStrategy}/>}
-        {tab==="My Strategy"&&<MyStrategy stocks={selectedStocks} onRemove={removeFromStrategy} onPurchase={recordPurchase} onSale={recordSale} onUndoPurchase={undoPurchase}/> }
+        {tab==="My Strategy"&&<MyStrategy stocks={selectedStocks} onRemove={removeFromStrategy} onPurchase={recordPurchase} onSale={recordSale} onUndoPurchase={undoPurchase} onRefreshPrices={refreshStrategyPrices} refreshingPrices={priceRefreshing}/> }
         {tab==="Cash"&&<section className="panel settings"><div className="sectionTitle"><div><div className="eyebrow">STRATEGY CAPITAL</div><h2>Cash management</h2><p>Opening balance is $10,000. Deposits, withdrawals and reserve movements are recorded in a persistent ledger.</p></div><Wallet size={19}/></div>
           <div className="metricsGrid"><Metric label="TOTAL STRATEGY CASH" value={money(cash?.total_cash??10000)}/><Metric label="AVAILABLE TO INVEST" value={money(cash?.available_cash??10000)}/><Metric label="RESERVED CASH" value={money(cash?.reserved_cash??0)}/><Metric label="LAST CASH UPDATE" value={cash?.updated_at?new Date(cash.updated_at).toLocaleDateString():"Opening balance"}/></div>
           <div className="subsection"><h3>Record a cash movement</h3><p>Deposit adds money, withdrawal removes available cash, reserve moves available cash into your protected reserve, and release makes reserved cash available again.</p>
@@ -220,12 +258,12 @@ function Recommendations({dashboard,loading,onRefresh,selected,onAdd}:{dashboard
     {otherWarnings.length>0&&<div className="warningBox">{otherWarnings.map((w,i)=><p key={i}><CircleAlert size={14}/>{w}</p>)}</div>}
     <div className="dataFoot">Data as of {dashboard?.as_of?new Date(dashboard.as_of).toLocaleString():"waiting"} · Yahoo Finance via yfinance · daily data, not intraday.</div></>;
 }
-function MyStrategy({stocks,onRemove,onPurchase,onSale,onUndoPurchase}:{stocks:any[];onRemove:(ticker:string)=>void;onPurchase:(ticker:string,shares:number,price:number)=>Promise<void>;onSale:(ticker:string,shares:number,price:number)=>Promise<void>;onUndoPurchase:(ticker:string,tradeId:number,shares:number,price:number)=>Promise<void>}){
+function MyStrategy({stocks,onRemove,onPurchase,onSale,onUndoPurchase,onRefreshPrices,refreshingPrices}:{stocks:any[];onRemove:(ticker:string)=>void;onPurchase:(ticker:string,shares:number,price:number)=>Promise<void>;onSale:(ticker:string,shares:number,price:number)=>Promise<void>;onUndoPurchase:(ticker:string,tradeId:number,shares:number,price:number)=>Promise<void>;onRefreshPrices:()=>void;refreshingPrices:boolean}){
   const [forms,setForms]=useState<Record<string,{shares:string;price:string;open:boolean;busy:boolean;saleOpen?:boolean}>>({});
   const update=(ticker:string,patch:any)=>setForms(old=>({...old,[ticker]:{shares:"1",price:"",open:false,busy:false,...old[ticker],...patch}}));
   const submit=async(x:any)=>{const f=forms[x.ticker]||{shares:"1",price:String(x.current_price||""),open:true,busy:false};const q=Number(f.shares),p=Number(f.price);if(!(q>0&&p>0))return;update(x.ticker,{busy:true});try{await onPurchase(x.ticker,q,p);update(x.ticker,{open:false,busy:false});}catch(e:any){alert(e.message||"Purchase could not be recorded.");update(x.ticker,{busy:false});}};
   const submitSale=async(x:any)=>{const f=forms[x.ticker]||{shares:"1",price:String(x.current_price||""),open:false,busy:false};const q=Number(f.shares),p=Number(f.price);if(!(q>0&&q<=Number(x.shares_owned)&&p>0))return;update(x.ticker,{busy:true});try{await onSale(x.ticker,q,p);update(x.ticker,{saleOpen:false,busy:false});}catch(e:any){alert(e.message||"Sale could not be recorded.");update(x.ticker,{busy:false});}};
-  return <section className="panel"><div className="sectionTitle"><div><div className="eyebrow">APPROVED STOCKS & LIVE POSITIONS</div><h2>My Strategy</h2><p>Track stop and target levels, record actual purchases, and monitor performance from your purchase price.</p></div></div>
+  return <section className="panel"><div className="sectionTitle"><div><div className="eyebrow">APPROVED STOCKS & LIVE POSITIONS</div><h2>My Strategy</h2><p>Track stop and target levels, record actual purchases, and monitor performance from your purchase price. Prices refresh on demand using the latest available daily data.</p></div><button className="secondaryButton" onClick={onRefreshPrices} disabled={refreshingPrices||!stocks.length}><RefreshCw size={15} className={refreshingPrices?"spin":""}/>{refreshingPrices?"Refreshing prices…":"Refresh Prices"}</button></div>
   {!stocks.length?<div className="empty"><Bookmark size={26}/><h2>No stocks selected</h2><p>Your strategy is empty. Review recommendations and add the stocks you want to follow.</p></div>:stocks.map((x)=>{const c=x.recommendation||{},current=Number(x.current_price||0),stop=Number(c.stop||0),entry=Number(c.entry||0),target=Number(c.target||0),score=Number(c.score||0),lo=Math.min(...[current,stop,entry,target].filter(v=>v>0)),hi=Math.max(...[current,stop,entry,target].filter(v=>v>0)),span=Math.max(hi-lo,0.01),pos=(v:number)=>Math.max(0,Math.min(100,(v-lo)/span*100));const f=forms[x.ticker]||{shares:"1",price:String(current||""),open:false,busy:false};let action="LEVELS UNAVAILABLE",actionTone="neutral",actionDetail="Refresh market data and confirm stop, entry, and target levels.";if(current>0&&stop>0&&entry>0&&target>0){if(current<=stop){action="STOP REACHED · REVIEW EXIT";actionTone="danger";actionDetail="Price is at or below the planned stop-loss.";}else if(current>=target){action="TARGET REACHED · REVIEW PROFIT";actionTone="success";actionDetail="Price is at or above the target price.";}else if(current<=entry){action="BUY ZONE";actionTone="buy";actionDetail="Price is at or below the suggested entry and above the stop-loss.";}else if(current>=target*0.97){action="HOLD · NEAR TARGET";actionTone="watch";actionDetail="Price is within 3% of the target.";}else{action="HOLD";actionTone="neutral";actionDetail="Price is between the suggested entry and target.";}}return <div className={`strategyPosition ${Number(x.shares_owned)>0?"hasLivePosition":"watchPosition"}`} key={x.ticker}>
     <div className="strategyPositionHead"><div><b>{x.ticker}</b><small>{x.price_as_of||"Quote date unavailable"}</small></div><div className="strategyHeadMetrics"><div className="strategyScorePill"><small>QUANT SCORE</small><b>{score.toFixed(0)}<span>/100</span></b></div><div className="strategyCurrent"><small>CURRENT PRICE</small><b>{money(current)}</b></div></div></div>
     <div className="strategyActionRow"><span className={`strategyActionPill ${actionTone}`}>{action}</span><small>{actionDetail}</small></div>
