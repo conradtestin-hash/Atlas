@@ -53,3 +53,13 @@ The Dockerfile installs Node dependencies, runs the Vite build, then serves the 
 ## Free universe discovery
 
 The Watchlist tab includes **Auto-build your universe**, which calls `GET /api/universe/discover`. It first uses Nasdaq's publicly accessible stock screener endpoint and falls back to Yahoo Finance's public predefined screeners if Nasdaq is unavailable. Both are accessed without an API key or paid subscription. Candidates are preliminary U.S.-listed stock candidates meeting minimum price, market-cap and trading-volume thresholds. Users select which symbols to add to the draft strategy universe, then save the strategy and run Atlas screening. Discovery is not a buy signal. Atlas's existing momentum, relative-strength, volatility and risk rules remain the qualification step. The public Nasdaq endpoint may change, throttle requests or become temporarily unavailable; the UI reports source errors rather than fabricating candidates.
+
+
+## Daily market-data refresh and strategy purchase history
+
+- Atlas queues the configured strategy universe plus all tickers in My Strategy for one daily Yahoo Finance historical-data refresh.
+- The daily refresh is started by the backend scheduler while the Railway service is running. The browser's initial-load request is idempotent and will not queue a second daily run.
+- Yahoo Finance requests remain serialized: one ticker per request with 15 seconds between requests. Data is stored in the database cache.
+- Recommendations are recalculated on page initial load and on an explicit manual refresh. Moving between workspace tabs does not trigger a screen or market-data refresh.
+- My Strategy positions and purchase records are fetched on page initial load and remain in client state while moving between tabs.
+- Each stock exposes its purchase records with date, whole shares, purchase price, and total. The row-level Sell action opens a sale form; Remove reverses that purchase and restores cash when the transaction history permits. A purchase with dependent later sales cannot be removed, to preserve ledger integrity.

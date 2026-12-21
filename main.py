@@ -176,6 +176,10 @@ def init_db():
         conn.execute(text("""CREATE TABLE IF NOT EXISTS market_data_worker_lease (
             id INTEGER PRIMARY KEY, owner TEXT NOT NULL DEFAULT '', lease_until REAL NOT NULL DEFAULT 0
         )"""))
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS atlas_daily_refresh (
+            refresh_key TEXT PRIMARY KEY, refresh_date TEXT NOT NULL,
+            queued_count INTEGER NOT NULL DEFAULT 0, completed_at TEXT
+        )"""))
         conn.execute(text("""CREATE TABLE IF NOT EXISTS strategy_selected_stocks (
             ticker TEXT PRIMARY KEY, added_at TEXT NOT NULL, recommendation TEXT NOT NULL
         )"""))
@@ -519,7 +523,9 @@ def _claim_next_market_data_job():
         row = conn.execute(text("""UPDATE market_data_sync_queue
             SET status='in_progress', updated_at=:now
             WHERE ticker=(SELECT ticker FROM market_data_sync_queue
-                WHERE status='pending' ORDER BY CASE WHEN ticker='SPY' THEN 0 ELSE 1 END, requested_at, ticker LIMIT 1)
+                WHERE status='pending' ORDER BY CASE WHEN ticker='SPY' THEN 0
+                    WHEN ticker IN (SELECT ticker FROM strategy_selected_stocks) THEN 1 ELSE 2 END,
+                    requested_at, ticker LIMIT 1)
               AND status='pending'
             RETURNING ticker,period,min_observations,attempts"""), {"now": now}).first()
     return row
@@ -730,7 +736,7 @@ def fetch_market_histories(tickers, period="1y", min_observations=80):
               "warnings": warnings}
     return histories, status
 
-def run_screen(strategy: dict):
+def run_screen(strategy: dict, force_refresh: bool = False):
     # A user pressing Run Screen also wakes durable pending work, even if a
     # previously computed screen is still within its short result-cache window.
     with engine.connect() as conn:
@@ -741,7 +747,7 @@ def run_screen(strategy: dict):
     now = time.time()
     with _SCREEN_CACHE_LOCK:
         cached = _SCREEN_CACHE.get(cache_key)
-        if cached and now - cached["created"] < _SCREEN_CACHE_TTL_SECONDS:
+        if not force_refresh and cached and now - cached["created"] < _SCREEN_CACHE_TTL_SECONDS:
             return json.loads(json.dumps(cached["result"]))
 
     tickers = strategy["universe"]
@@ -1050,6 +1056,61 @@ def health():
             "market_data_cache":"persistent_database_cache",
             "provider_cooldown_until":None}
 
+@app.post("/api/market-data/daily-refresh")
+def daily_market_data_refresh():
+    """Queue the full strategy universe at most once per UTC calendar day."""
+    _, strategy = current_strategy()
+    tickers = list(dict.fromkeys(
+        [str(t).strip().upper() for t in strategy.get("universe", []) if str(t).strip()]
+    ))
+    with engine.connect() as conn:
+        selected = conn.execute(text("SELECT ticker FROM strategy_selected_stocks ORDER BY ticker")).all()
+    tickers = list(dict.fromkeys(tickers + [str(row[0]).upper() for row in selected]))
+    today = datetime.now(timezone.utc).date().isoformat()
+    with engine.connect() as conn:
+        prior = conn.execute(text(
+            "SELECT refresh_date,queued_count FROM atlas_daily_refresh WHERE refresh_key='market_data'"
+        )).first()
+        if prior and prior[0] == today:
+            pending = conn.execute(text(
+                "SELECT COUNT(*) FROM market_data_sync_queue WHERE status IN ('pending','in_progress')"
+            )).scalar() or 0
+            return {"already_queued_today": True, "refresh_date": today,
+                    "queued_count": int(prior[1]), "pending": int(pending)}
+    # Queue outside the daily-marker transaction to avoid nested DB transactions.
+    _queue_market_data(tickers, "1y", 80)
+    with engine.begin() as conn:
+        conn.execute(text("""INSERT INTO atlas_daily_refresh(refresh_key,refresh_date,queued_count,completed_at)
+            VALUES ('market_data',:d,:n,NULL)
+            ON CONFLICT (refresh_key) DO UPDATE SET refresh_date=excluded.refresh_date,
+                queued_count=excluded.queued_count, completed_at=NULL"""),
+            {"d": today, "n": len(tickers)})
+    _start_market_data_worker()
+    return {"already_queued_today": False, "refresh_date": today,
+            "queued_count": len(tickers), "pending": len(tickers)}
+
+
+def _daily_market_data_scheduler():
+    # Runs while the Railway service is alive. The database date marker makes
+    # this safe to coexist with the browser's initial-load request.
+    while True:
+        try:
+            daily_market_data_refresh()
+        except Exception:
+            logging.exception("Atlas daily market-data refresh could not be queued")
+        time.sleep(3600)
+
+
+@app.on_event("startup")
+def start_daily_market_data_scheduler():
+    thread = threading.Thread(
+        target=_daily_market_data_scheduler,
+        name="atlas-daily-market-data-scheduler",
+        daemon=True
+    )
+    thread.start()
+
+
 @app.get("/api/market-data/status")
 def market_data_status():
     with engine.connect() as conn:
@@ -1085,6 +1146,10 @@ def get_strategy_stocks():
             latest_price=float(quote[0]) if quote and quote[0] is not None else rec.get("price")
             price_date=quote[1] if quote else rec.get("data_as_of")
             pos=conn.execute(text("SELECT shares,average_cost,first_purchase_at FROM strategy_positions WHERE ticker=:t"),{"t":r[0]}).first()
+            trades=conn.execute(text("""SELECT id,shares,price,total_cost,created_at,action
+                FROM strategy_position_trades WHERE ticker=:t ORDER BY id ASC"""),{"t":r[0]}).all()
+            trade_items=[{"id":int(t[0]),"shares":float(t[1]),"price":float(t[2]),
+                          "total":float(t[3]),"created_at":t[4],"action":t[5]} for t in trades]
             shares=float(pos[0]) if pos else 0.0
             avg=float(pos[1]) if pos else None
             market_value=shares*float(latest_price) if shares and latest_price else 0.0
@@ -1095,7 +1160,8 @@ def get_strategy_stocks():
                            "price_as_of":price_date,"shares_owned":shares,"average_purchase_price":round(avg,2) if avg is not None else None,
                            "cost_basis":round(cost_basis,2),"market_value":round(market_value,2),
                            "unrealized_pnl":round(pnl,2),"unrealized_pnl_pct":round(pnl/cost_basis*100,2) if cost_basis else None,
-                           "first_purchase_at":pos[2] if pos else None})
+                           "first_purchase_at":pos[2] if pos else None,
+                           "trades":trade_items})
     return {"stocks":output}
 
 @app.post("/api/strategy/stocks")
@@ -1281,7 +1347,7 @@ def screen(payload:dict[str,Any]):
         strategy["capital"] = max(0.0, round(float(cash_state[0])-float(cash_state[1]),2))
     if strategy["capital"] <= 0:
         raise HTTPException(400,"No available cash to allocate. Add cash or release a reserve first.")
-    result=run_screen(strategy)
+    result=run_screen(strategy, force_refresh=bool(payload.get("force_refresh", False)))
     version,_=current_strategy()
     with engine.begin() as conn:
         next_id = int(conn.execute(text("SELECT COALESCE(MAX(id),0)+1 FROM screen_runs")).scalar())
