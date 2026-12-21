@@ -49,3 +49,7 @@ The Dockerfile installs Node dependencies, runs the Vite build, then serves the 
 - Adds a hard 20% model-capital cap per recommended stock to prevent one name dominating suggested allocations.
 - Adds explicit candidate rejection counts (missing/stale history, liquidity, volatility, price, and score filters) to explain why fewer stocks qualify.
 - Existing portfolio and cash data remain stored in PostgreSQL; no stock is automatically added to My Strategy.
+
+## Free universe discovery
+
+The Watchlist tab includes **Auto-build your universe**, which calls `GET /api/universe/discover`. It uses Nasdaq's publicly accessible stock screener endpoint (no API key or paid subscription) to identify preliminary U.S.-listed common-stock candidates meeting minimum price, market-cap and trading-volume thresholds. Users select which symbols to add to the draft strategy universe, then save the strategy and run Atlas screening. Discovery is not a buy signal. Atlas's existing momentum, relative-strength, volatility and risk rules remain the qualification step. The public Nasdaq endpoint may change, throttle requests or become temporarily unavailable; the UI reports source errors rather than fabricating candidates.

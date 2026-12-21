@@ -6,6 +6,8 @@ import threading
 import random
 import logging
 import uuid
+import urllib.request
+import urllib.parse
 from datetime import datetime, timezone, timedelta
 from typing import Any
 
@@ -875,6 +877,78 @@ def empty_dashboard(strategy: dict):
         "effective_weights": weights_for_regime("unknown"),
         "warnings": ["No screen has been run yet. Select Run stock screen to request market data."]
     }
+
+
+
+@app.get("/api/universe/discover")
+def discover_universe(limit: int = 150):
+    """Discover liquid U.S. common-stock candidates from Nasdaq's public screener.
+    This is a free public endpoint; candidates still require Atlas quantitative screening.
+    """
+    limit = max(25, min(int(limit), 300))
+    url = "https://api.nasdaq.com/api/screener/stocks?" + urllib.parse.urlencode({
+        "tableonly": "true", "limit": "5000", "offset": "0",
+        "exchange": "nasdaq,nyse,amex", "marketcap": "all", "volume": "all"
+    })
+    request = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (compatible; AtlasUniverseResearch/1.0)",
+        "Accept": "application/json, text/plain, */*",
+        "Origin": "https://www.nasdaq.com", "Referer": "https://www.nasdaq.com/"
+    })
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        rows = ((payload.get("data") or {}).get("table") or {}).get("rows") or []
+        if not rows:
+            raise ValueError("The public screener returned no stock rows.")
+    except Exception as exc:
+        raise HTTPException(502, f"Free stock-universe source is temporarily unavailable: {exc}")
+
+    def number(value):
+        if value is None: return 0.0
+        raw = str(value).replace("$", "").replace(",", "").replace("%", "").strip()
+        multiplier = 1.0
+        if raw.endswith(("T", "B", "M", "K")):
+            multiplier = {"T":1e12,"B":1e9,"M":1e6,"K":1e3}[raw[-1]]
+            raw = raw[:-1]
+        try: return float(raw) * multiplier
+        except (TypeError, ValueError): return 0.0
+
+    excluded_terms = (" ETF", " ETN", "WARRANT", "RIGHTS", "PREFERRED", "DEPOSITARY", "UNIT")
+    candidates = []
+    for row in rows:
+        ticker = str(row.get("symbol") or "").strip().upper()
+        name = str(row.get("name") or "").strip()
+        price = number(row.get("lastsale"))
+        volume = number(row.get("volume"))
+        market_cap = number(row.get("marketCap"))
+        exchange = str(row.get("exchange") or "").strip()
+        if not ticker or len(ticker) > 6 or any(ch not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ.-" for ch in ticker): continue
+        if any(term in name.upper() for term in excluded_terms): continue
+        if price < 5 or volume < 250000 or market_cap < 300000000: continue
+        if exchange and exchange.upper() not in {"NASDAQ", "NYSE", "AMEX"}: continue
+        dollar_volume = price * volume
+        candidates.append({
+            "ticker": ticker, "name": name, "price": round(price, 2),
+            "volume": int(volume), "market_cap": round(market_cap),
+            "dollar_volume": round(dollar_volume),
+            "sector": str(row.get("sector") or "Not supplied"),
+            "industry": str(row.get("industry") or "Not supplied"),
+            "exchange": exchange or "U.S. listed",
+            "source": "Nasdaq public stock screener",
+            "screen_reason": "Meets initial price, market-cap and trading-volume thresholds; pending Atlas technical/risk screening."
+        })
+    candidates.sort(key=lambda item: item["dollar_volume"], reverse=True)
+    return {
+        "source": "Nasdaq public stock screener",
+        "as_of": datetime.now(timezone.utc).isoformat(),
+        "criteria": {"listing": "Nasdaq, NYSE or AMEX", "minimum_price": 5, "minimum_market_cap": 300000000, "minimum_daily_volume": 250000},
+        "count": min(len(candidates), limit),
+        "total_qualified": len(candidates),
+        "candidates": candidates[:limit],
+        "disclaimer": "This is a preliminary liquidity/universe screen, not a buy recommendation. Atlas's momentum, relative-strength, volatility and risk filters must still be run before a stock can qualify."
+    }
+
 
 @app.get("/api/health")
 def health():
