@@ -15,7 +15,7 @@ import yfinance as yf
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, text, inspect
 from sqlalchemy.exc import SQLAlchemyError
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./atlas.db")
@@ -198,12 +198,9 @@ def init_db():
         )"""))
         conn.execute(text("""CREATE TABLE IF NOT EXISTS strategy_position_trades (
             id INTEGER PRIMARY KEY, ticker TEXT NOT NULL, shares REAL NOT NULL,
-            price REAL NOT NULL, total_cost REAL NOT NULL, created_at TEXT NOT NULL
+            price REAL NOT NULL, total_cost REAL NOT NULL, created_at TEXT NOT NULL,
+            action TEXT NOT NULL DEFAULT 'purchase'
         )"""))
-        try:
-            conn.execute(text("ALTER TABLE strategy_position_trades ADD COLUMN action TEXT NOT NULL DEFAULT 'purchase'"))
-        except Exception:
-            pass
         cash_count = conn.execute(text("SELECT COUNT(*) FROM strategy_cash_state WHERE id=1")).scalar() or 0
         if not cash_count:
             now = datetime.now(timezone.utc).isoformat()
@@ -229,6 +226,15 @@ def init_db():
                         )
                 except Exception:
                     pass
+    # Inspect after the table-creation transaction commits. A duplicate-column
+    # ALTER caught inside a PostgreSQL transaction still aborts that transaction.
+    trade_columns = {column["name"] for column in inspect(engine).get_columns("strategy_position_trades")}
+    if "action" not in trade_columns:
+        with engine.begin() as migration_conn:
+            migration_conn.execute(text(
+                "ALTER TABLE strategy_position_trades ADD COLUMN action TEXT NOT NULL DEFAULT 'purchase'"
+            ))
+
 init_db()
 
 def current_strategy():
