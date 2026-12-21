@@ -41,3 +41,11 @@ The return window is saved with each strategy version. Current target-distance c
 
 ## Build
 The Dockerfile installs Node dependencies, runs the Vite build, then serves the frontend from FastAPI. `npm run build` is the frontend build command.
+
+
+## v0.5.0 display and diversification correction
+- Restores Backtesting, Strategy Lab, and Watchlist navigation; their existing historical analysis panels remain available.
+- Displays the latest available daily Yahoo Finance price on recommendation cards and selected strategy stocks, including quote date. This is not an intraday real-time quote.
+- Adds a hard 20% model-capital cap per recommended stock to prevent one name dominating suggested allocations.
+- Adds explicit candidate rejection counts (missing/stale history, liquidity, volatility, price, and score filters) to explain why fewer stocks qualify.
+- Existing portfolio and cash data remain stored in PostgreSQL; no stock is automatically added to My Strategy.

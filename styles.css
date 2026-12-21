@@ -242,3 +242,5 @@ body {
 @media(max-width:600px){.sidebar nav{grid-template-columns:repeat(6,minmax(0,1fr))}.navItem,.navItem.active,.navItem:not(.active){font-size:7px;gap:3px}.navItem svg{width:16px;height:16px}}
 
 .recommendAction{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0 12px 36px;color:#8fa1b2;font-size:10px}.primaryButton.small{padding:8px 11px;min-height:34px}.candidateWrap{border-top:1px solid #202d3a}.candidateWrap .candidate{border-top:0}@media(max-width:600px){.recommendAction{padding-left:0;align-items:flex-start;flex-direction:column}.recommendAction button{width:100%}}
+.currentQuote{color:#77cdb0!important;font-size:8px!important;font-weight:600;}
+@media(max-width:600px){.currentQuote{font-size:8px!important}.sidebar nav{grid-template-columns:repeat(7,minmax(0,1fr))}.navItem,.navItem.active,.navItem:not(.active){font-size:6.5px;gap:2px}.navItem svg{width:15px;height:15px}}

@@ -732,6 +732,7 @@ def run_screen(strategy: dict):
 
     tickers = strategy["universe"]
     candidates, warnings = [], []
+    rejection_counts = {"stale_data": 0, "missing_history": 0, "price_filter": 0, "liquidity_filter": 0, "volatility_filter": 0, "score_filter": 0}
     benchmark_return = None
     all_symbols = list(dict.fromkeys(["SPY"] + tickers))
     histories, data_status = fetch_market_histories(all_symbols, period="1y", min_observations=80)
@@ -756,21 +757,34 @@ def run_screen(strategy: dict):
 
     for ticker in ([] if sp is None or benchmark_stale else tickers):
         if ticker in data_status["stale"]:
+            rejection_counts["stale_data"] += 1
             continue
         hist = histories.get(ticker)
         if hist is None or hist.empty:
+            rejection_counts["missing_history"] += 1
             continue
         try:
             c = score_candidate(ticker, hist, {}, effective_strategy, benchmark_return)
-            if c["price"] < strategy["min_price"]: continue
-            if c["_avg_volume"] < strategy["min_avg_volume"]: continue
-            if c["_atr_pct"] > strategy["max_atr_pct"]: continue
-            if c["score"] < strategy["min_score"]: continue
+            if c["price"] < strategy["min_price"]:
+                rejection_counts["price_filter"] += 1
+                continue
+            if c["_avg_volume"] < strategy["min_avg_volume"]:
+                rejection_counts["liquidity_filter"] += 1
+                continue
+            if c["_atr_pct"] > strategy["max_atr_pct"]:
+                rejection_counts["volatility_filter"] += 1
+                continue
+            if c["score"] < strategy["min_score"]:
+                rejection_counts["score_filter"] += 1
+                continue
             candidates.append(c)
         except Exception:
             continue
 
     warnings.extend(data_status["warnings"])
+    rejected_summary = ", ".join(f"{count} {key.replace('_',' ')}" for key,count in rejection_counts.items() if count)
+    if rejected_summary:
+        warnings.append(f"Candidate filtering: {len(candidates)} qualified; excluded counts: {rejected_summary}. Stocks failing one or more filters are not shown as buy recommendations.")
     if not candidates:
         warnings.append(
             "No symbols qualified. Yahoo Finance may be rate-limiting requests, or the strategy filters may be too restrictive."
@@ -785,24 +799,29 @@ def run_screen(strategy: dict):
 
     risk_budget = strategy["capital"] * strategy["max_loss_pct"] / 100
     per_position = risk_budget / max(len(selected), 1)
+    # Hard diversification guard: no single recommendation may consume more
+    # than 20% of model capital, even when a tight ATR stop implies a very
+    # large share count. Unused cash remains unallocated rather than forcing
+    # oversized concentration into the highest-ranked name.
+    per_name_cap = strategy["capital"] * 0.20
     available = strategy["capital"]
     for c in selected:
         risk_per_share = max(c["entry"] - c["stop"], 0.01)
-        shares = min(int(per_position / risk_per_share), int(available / c["entry"]))
+        shares = min(int(per_position / risk_per_share), int(per_name_cap / c["entry"]), int(available / c["entry"]))
         c["shares"] = max(0, shares)
         c["allocation"] = round(c["shares"] * c["entry"], 2)
         c["planned_loss"] = round(c["shares"] * risk_per_share, 2)
         c["recommended_shares"] = c["shares"]
         c["position_cost"] = c["allocation"]
-        c["share_rationale"] = (f"{c['shares']} whole shares: the smaller of the per-position loss-budget limit "
-            f"(${per_position:,.2f} divided by ${risk_per_share:.2f} risk per share) and available-capital limit. "
+        c["share_rationale"] = (f"{c['shares']} whole shares: limited by the per-position loss budget, available capital, "
+            f"and a 20% maximum single-stock allocation cap (${per_name_cap:,.2f}). "
             f"Planned stop risk is ${c['planned_loss']:,.2f}.")
         c["category"] = "Primary"
         available -= c["allocation"]
     for c in alternates:
         c["category"] = "Alternate"
         risk_per_share = max(c["entry"] - c["stop"], 0.01)
-        suggested_shares = min(int(per_position / risk_per_share), int(strategy["capital"] / max(c["entry"], 0.01)))
+        suggested_shares = min(int(per_position / risk_per_share), int(per_name_cap / max(c["entry"], 0.01)))
         c["shares"] = max(0, suggested_shares)
         c["recommended_shares"] = c["shares"]
         c["allocation"] = round(c["shares"] * c["entry"], 2)
@@ -900,7 +919,16 @@ def market_data_status():
 def get_strategy_stocks():
     with engine.connect() as conn:
         rows=conn.execute(text("SELECT ticker,added_at,recommendation FROM strategy_selected_stocks ORDER BY added_at DESC")).all()
-    return {"stocks":[{"ticker":r[0],"added_at":r[1],"recommendation":json.loads(r[2])} for r in rows]}
+        output=[]
+        for r in rows:
+            rec=json.loads(r[2])
+            quote=conn.execute(text("SELECT close,price_date FROM market_price_cache WHERE ticker=:t ORDER BY price_date DESC LIMIT 1"),{"t":r[0]}).first()
+            latest_price=float(quote[0]) if quote and quote[0] is not None else rec.get("price")
+            price_date=quote[1] if quote else rec.get("data_as_of")
+            output.append({"ticker":r[0],"added_at":r[1],"recommendation":rec,
+                           "current_price":round(float(latest_price),2) if latest_price is not None else None,
+                           "price_as_of":price_date})
+    return {"stocks":output}
 
 @app.post("/api/strategy/stocks")
 def add_strategy_stock(payload:dict[str,Any]):
