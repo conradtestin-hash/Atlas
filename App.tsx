@@ -127,6 +127,10 @@ function App() {
   const loadUniverseScores=async(refresh=false)=>{
     setUniverseScoresBusy(true);setError("");
     try{
+      if(!saved && tickerText.trim()){
+        setMessage("Your strategy has unsaved changes. Save settings first so universe scores use the updated ticker list.");
+        return;
+      }
       if(refresh && strategy.universe.length){
         setMessage(`Refreshing ${strategy.universe.length} universe stocks in batches…`);
         for(let i=0;i<strategy.universe.length;i+=400){
@@ -176,32 +180,33 @@ function App() {
     finally { setLoading(false); }
   };
   const screen = async () => {
-    if(loading||!dashboard)return;
-    const visibleCandidates=[...(dashboard.primary||[]),...(dashboard.alternates||[]),...(dashboard.speculative||[])];
-    const tickers=[...new Set(visibleCandidates.map(c=>c.ticker).filter(Boolean))];
-    if(!tickers.length){setMessage("There are no ranked opportunities to refresh yet.");return;}
+    if(loading)return;
     setLoading(true);setError("");
     try{
-      const result=await requestPriceRefresh(tickers,msg=>setMessage(`Recommendations: ${msg}`));
-      const quoteResponse=await fetch(`${API}/api/market-data/latest-prices?tickers=${encodeURIComponent(tickers.join(","))}`);
-      if(!quoteResponse.ok)throw new Error("Could not retrieve refreshed recommendation prices.");
-      const quoteData=await quoteResponse.json();
-      const prices=quoteData.prices||{};
-      const updateCandidates=(items:Candidate[])=>items.map(c=>{
-        const quote=prices[c.ticker];
-        if(!quote||!(Number(quote.price)>0))return c;
-        const price=Number(quote.price);
-        return {...c,price,data_as_of:quote.price_date||c.data_as_of,data_source:quote.source,
-          upside_pct:c.target>0?(c.target/price-1)*100:c.upside_pct,
-          downside_pct:c.stop>0?(c.stop/price-1)*100:c.downside_pct};
+      const activeUniverse=Array.from(new Set((strategy.universe||[]).map((t:string)=>t.trim().toUpperCase()).filter(Boolean)));
+      if(!activeUniverse.length)throw new Error("Add at least one ticker to your universe before refreshing recommendations.");
+      // Refresh the complete configured universe first, not just the currently
+      // displayed primary/alternate recommendations. This makes newly added
+      // tickers eligible for the next screen and keeps the screened count honest.
+      const priceResult=await requestPriceRefresh(activeUniverse,msg=>setMessage(`Refreshing universe prices: ${msg}`));
+      const response=await fetch(`${API}/api/screen`,{
+        method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({strategy:{...strategy,universe:activeUniverse},force_refresh:true})
       });
-      setDashboard(old=>old?{...old,primary:updateCandidates(old.primary||[]),alternates:updateCandidates(old.alternates||[]),speculative:updateCandidates(old.speculative||[])}:old);
-      const refreshed=Object.keys(prices).filter(t=>Number(prices[t]?.price)>0).length;
-      setMessage(result.timedOut?`Price refresh is continuing in the background · ${refreshed}/${tickers.length} prices currently available.`:
-        result.failed.length?`Recommendation prices updated · ${refreshed}/${tickers.length} available · ${result.failed.length} download(s) failed.`:
-        `Updated prices for ${refreshed}/${tickers.length} ranked opportunities using the latest available 15-minute quote where available. Rankings and stock selection were not rerun.`);
-      await refreshMarketDataStatus();
-    }catch(e:any){setError(e.message||"Recommendation price refresh failed.");}
+      const fresh=await response.json();
+      if(!response.ok)throw new Error(fresh.detail||"Could not rerun the stock screen.");
+      setDashboard(fresh);
+      const failed=priceResult.failed?.length||0;
+      setMessage(`Screen complete · ${fresh.summary?.screened??activeUniverse.length} stocks screened · ${fresh.summary?.qualified??0} qualified${failed?` · ${failed} price refreshes failed`:""}.`);
+      await refreshSelected();await refreshCash();await refreshMarketDataStatus();
+      // Refresh full-universe scores too, so newly added tickers appear without
+      // requiring a second manual load action after the recommendation screen.
+      if(tab==="Watchlist"){
+        const scoreResponse=await fetch(`${API}/api/universe/score`);
+        const scoreData=await scoreResponse.json();
+        if(scoreResponse.ok)setUniverseRows(scoreData.rows||[]);
+      }
+    }catch(e:any){setError(e.message||"Recommendation screen failed.");}
     finally{setLoading(false);}
   };
   const saveStrategy = async () => {
