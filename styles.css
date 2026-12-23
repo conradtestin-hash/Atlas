@@ -858,3 +858,18 @@ body {
 .livePerformanceFoot{margin:12px 0 0;color:var(--muted,#8491a5);font-size:10px;line-height:1.5}
 @media(max-width:760px){.livePerformancePanel{padding:15px 13px}.livePerformanceMetrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.livePerformanceMetric{padding:11px}.livePerformanceHeading{gap:8px}.livePerformanceHeading p{max-width:260px}.livePerformanceHolding{grid-template-columns:.8fr 1fr 1fr;gap:7px}}
 @media(max-width:390px){.livePerformanceHeading{flex-direction:column}.livePerformanceMetric b{font-size:16px}.livePerformanceHolding{grid-template-columns:.7fr 1fr 1fr}.liveHoldingValue b,.liveHoldingPnl b{font-size:12px}}
+
+
+/* Saved share sizing and portfolio-level buy/sell guidance */
+.savedSharePlan{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:12px 0;padding:11px 13px;border:1px solid var(--border,#273244);border-radius:10px;background:rgba(148,163,184,.045)}
+.savedSharePlan span{font-size:10px;letter-spacing:.08em;color:var(--muted,#94a3b8);font-weight:700}
+.savedSharePlan b{font-size:15px;color:var(--text,#e5e7eb)}
+.savedSharePlan small{font-size:11px;color:var(--muted,#94a3b8)}
+.strategyAdvicePanel{margin:14px 0 20px;padding:18px;border:1px solid var(--border,#273244);border-radius:14px;background:var(--panel,#111827)}
+.strategyAdviceList{display:flex;flex-direction:column;gap:0}
+.strategyAdviceRow{display:grid;grid-template-columns:minmax(100px,.8fr) minmax(180px,2fr) minmax(90px,.7fr);gap:14px;align-items:center;padding:13px 0;border-top:1px solid var(--border,#273244)}
+.strategyAdviceIdentity,.strategyAdviceAction,.strategyAdviceQuantity{display:flex;flex-direction:column;gap:4px;min-width:0}
+.strategyAdviceIdentity b{font-size:15px}
+.strategyAdviceIdentity small,.strategyAdviceAction small,.strategyAdviceQuantity small{font-size:11px;line-height:1.4;color:var(--muted,#94a3b8)}
+.strategyAdviceQuantity b{font-size:14px}
+@media(max-width:640px){.strategyAdvicePanel{padding:13px}.strategyAdviceRow{grid-template-columns:1fr auto;gap:8px}.strategyAdviceAction{grid-column:1/-1;grid-row:2}.strategyAdviceQuantity{align-items:flex-end}}
