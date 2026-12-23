@@ -17,14 +17,14 @@ type Candidate = {
   downside_pct: number; reward_risk: number; shares: number; allocation: number;
   planned_loss: number; factors: Record<string, number>; data_as_of: string;
   selection_summary?: string; why_selected?: string[]; before_buy?: string[]; risk_notes?: string[];
-  company_description?: string; sector?: string;
+  company_description?: string; sector?: string; data_source?: string;
   recommended_shares?: number; position_cost?: number; share_rationale?: string;
 };
 type LabMetrics = { periods:number; total_return_pct:number|null; annualized_return_pct:number|null; max_drawdown_pct:number|null; win_rate_pct:number|null; sharpe:number|null };
 type StrategyLabResult = { method:string; static_profile:LabMetrics; adaptive_profile:LabMetrics; benchmark:LabMetrics; relative_winner:string; folds:any[]; warnings:string[]; as_of:string };
 type LabHistory = { id:number; created_at:string; strategy_name:string; adaptive_return_pct:number|null; static_return_pct:number|null; benchmark_return_pct:number|null; adaptive_drawdown_pct:number|null; periods:number|null };
 type OptimizationResult = { profile_name:string; weights:Record<string,number>; objective_score:number; metrics:any; valid_periods:number; profiles_tested:number; search_method:string; explanation:string[]; caveats:string[]; data_warnings:string[]; as_of:string };
-type MarketDataStatus = { cached_symbols:number; cached_rows:number; queue_pending:number; queue_completed:number; queue_failed:number; current_ticker:string|null; cooldown_active:boolean; cooldown_until:string|null; worker_active:boolean; request_interval_seconds:number; last_failure:string|null };
+type MarketDataStatus = { cached_symbols:number; cached_rows:number; queue_pending:number; queue_completed:number; queue_failed:number; current_ticker:string|null; cooldown_active:boolean; cooldown_until:string|null; worker_active:boolean; request_interval_seconds:number; batch_size?:number; fresh_intraday_quotes?:number; last_failure:string|null };
 type Dashboard = {
   data_status: string; as_of: string; strategy: Strategy;
   primary: Candidate[]; alternates: Candidate[]; speculative: Candidate[];
