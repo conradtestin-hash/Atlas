@@ -89,3 +89,23 @@ The My Strategy header now shows the local date and time when the most recent on
 ## My Strategy mobile header layout repair
 
 The My Strategy section header now uses a dedicated responsive grid. On mobile, the eyebrow/title/description occupy the full panel width and the Refresh Prices button plus last-refreshed timestamp sit below the copy. This prevents the refresh control from compressing the text into a narrow vertical column or overlapping the header.
+
+
+## YFinance sync improvements
+
+- Daily history downloads are now batched (default 5 symbols per request) rather than one request per ticker. The batch size and request spacing can be tuned with `YF_BATCH_SIZE` (1–20, default 5) and `YF_BATCH_REQUEST_INTERVAL_SECONDS` (default 15).
+- Each successful batch also requests the latest available 15-minute bars for the same symbols, including pre/post-market bars, and stores the latest quote separately from the daily historical cache.
+- My Strategy and Recommendations current-price lookups prefer a recent 15-minute quote fetched within the last 18 hours; otherwise they fall back to the latest daily close. Daily history remains the source for technical indicators and backtests.
+- The 15-minute history window is limited by Yahoo's intraday retention; this implementation requests only the last five days.
+- Yahoo rate-limit responses now trigger a persisted provider cooldown (default 300 seconds) instead of immediately looping/retrying. Configure with `YF_RATE_LIMIT_COOLDOWN_SECONDS`. A later refresh request or scheduled worker wake can resume pending work.
+- This remains an unofficial Yahoo Finance/yfinance integration. Quotes can be delayed, missing, or rate-limited; they are not guaranteed real-time exchange data.
+
+
+## Full universe scoring and manual strategy additions
+
+- Strategy Settings now includes a **Universe** subtab with a list of every configured ticker, not only recommendation-qualified candidates.
+- Each row shows Atlas score, latest available current price, upside to target, downside to stop, qualification status and the reason it was filtered.
+- Sorting and status filters are available. Rows filtered out of recommendations remain eligible for manual addition to My Strategy.
+- Adding a filtered or manually selected ticker to My Strategy does not change its score, bypass the strategy filters, or label it as a recommendation.
+- The `/api/universe/score` endpoint calculates the score for every configured ticker using cached daily history and recent 15-minute quotes where available. Missing history is shown as missing data, not a zero score.
+- Refresh Universe queues the configured universe in chunks and uses the batched Yahoo download pipeline. The full universe list is not truncated to the ranked recommendation list.
