@@ -805,3 +805,29 @@ body {
  .universeStatus{grid-column:1/-1}
  .universeAddButton{grid-column:1/-1;grid-row:auto;width:100%}
 }
+
+/* Click-to-open quantitative score explanations */
+.scoreTooltipWrap{position:relative;display:inline-flex;align-items:center}
+.scoreTooltipTrigger{display:inline-flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:2px 5px;border:0;background:transparent;color:inherit;cursor:pointer;font:inherit;min-width:42px}
+.scoreTooltipTrigger>span{font:700 17px Manrope,sans-serif;color:#e8eef5}
+.scoreTooltipTrigger>small{font-size:8px;letter-spacing:.7px;color:#7f91a4}
+.scoreInfoMark{color:#58cda6;font-size:10px}
+.scoreTooltipPanel{position:absolute;z-index:30;top:calc(100% + 9px);left:50%;transform:translateX(-50%);width:min(310px,calc(100vw - 34px));padding:14px 15px;background:#14212d;border:1px solid #3a5363;border-radius:11px;box-shadow:0 16px 44px #0009;text-align:left;color:#dce6ee;white-space:normal}
+.scoreTooltipPanel:before{content:"";position:absolute;top:-6px;left:calc(50% - 6px);width:10px;height:10px;background:#14212d;border-left:1px solid #3a5363;border-top:1px solid #3a5363;transform:rotate(45deg)}
+.scoreTooltipHead{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:11px}
+.scoreTooltipHead button{border:0;background:transparent;color:#9eafbd;font-size:21px;line-height:1;cursor:pointer}
+.scoreTooltipValue{font:800 25px Manrope,sans-serif;color:#5ed3ae;margin-top:8px}
+.scoreTooltipValue small{font:500 11px 'DM Sans',sans-serif;color:#8295a7}
+.scoreTooltipPanel>p{font-size:10px;line-height:1.5;color:#b5c3cf;margin:7px 0 10px}
+.scoreFactorList{display:grid;gap:6px;padding:9px 0;border-top:1px solid #2b3c49;border-bottom:1px solid #2b3c49}
+.scoreFactorList>div{display:flex;justify-content:space-between;gap:10px;font-size:10px}
+.scoreFactorList span{color:#9aabba}.scoreFactorList b{color:#e4edf3;font-variant-numeric:tabular-nums}
+.scoreTooltipSubhead{font-size:9px;letter-spacing:.8px;text-transform:uppercase;color:#5ed3ae;font-weight:700;margin:10px 0 5px}
+.scoreTooltipPanel ul{margin:0;padding-left:16px;color:#c1ced8;font-size:10px;line-height:1.5}
+.scoreTooltipPanel li+li{margin-top:4px}
+.scoreTooltipFoot{display:block;margin-top:10px;color:#7f91a2;font-size:9px;line-height:1.4}
+.scoreBox .scoreTooltipTrigger{min-width:48px}
+.strategyScorePill .scoreTooltipTrigger{align-items:flex-start;padding:0}
+.strategyScorePill .scoreTooltipTrigger>span{font:700 17px Manrope,sans-serif}
+.universeMetric .scoreTooltipTrigger{align-items:flex-start;padding:0}
+@media(max-width:760px){.scoreTooltipPanel{left:auto;right:-8px;transform:none}.scoreTooltipPanel:before{left:auto;right:20px}}
