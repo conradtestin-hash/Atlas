@@ -109,3 +109,8 @@ The My Strategy section header now uses a dedicated responsive grid. On mobile, 
 - Adding a filtered or manually selected ticker to My Strategy does not change its score, bypass the strategy filters, or label it as a recommendation.
 - The `/api/universe/score` endpoint calculates the score for every configured ticker using cached daily history and recent 15-minute quotes where available. Missing history is shown as missing data, not a zero score.
 - Refresh Universe queues the configured universe in chunks and uses the batched Yahoo download pipeline. The full universe list is not truncated to the ranked recommendation list.
+
+
+## Universe tab visibility correction
+
+The Strategy navigation now explicitly includes a fourth subtab named **Universe** beside Settings, Backtesting and Strategy Lab. It is rendered under the Strategy navigation item and displays the full-universe score list. This correction also adds the `/api/universe/score` backend endpoint required by the page.

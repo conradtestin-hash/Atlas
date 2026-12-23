@@ -49,7 +49,7 @@ const pct = (n:number) => `${n>=0?"+":""}${n.toFixed(1)}%`;
 
 function App() {
   const [tab,setTab] = useState("Recommendations");
-  const [strategySection,setStrategySection] = useState<"Settings"|"Backtesting"|"Strategy Lab">("Settings");
+  const [strategySection,setStrategySection] = useState<"Settings"|"Backtesting"|"Strategy Lab"|"Universe">("Settings");
   const [strategy,setStrategy] = useState<Strategy>(defaultStrategy);
   const [dashboard,setDashboard] = useState<Dashboard|null>(null);
   const [loading,setLoading] = useState(false);
@@ -76,6 +76,10 @@ function App() {
   const [universeSelected,setUniverseSelected] = useState<string[]>([]);
   const [universeInfo,setUniverseInfo] = useState<any>(null);
   const [universeSearch,setUniverseSearch] = useState("");
+  const [universeRows,setUniverseRows] = useState<any[]>([]);
+  const [universeScoresBusy,setUniverseScoresBusy] = useState(false);
+  const [universeSort,setUniverseSort] = useState("score");
+  const [universeFilter,setUniverseFilter] = useState("All");
   const refreshCash = async()=>{try{const r=await fetch(`${API}/api/cash`);if(r.ok)setCash(await r.json());}catch{}};
   const refreshSelected = async()=>{try{const r=await fetch(`${API}/api/strategy/stocks`);if(r.ok){const d=await r.json();setSelectedStocks(d.stocks||[]);}}catch{}};
   const requestPriceRefresh = async(tickers:string[], onProgress?:(message:string)=>void)=>{
@@ -116,6 +120,33 @@ function App() {
   const refreshMarketDataStatus = async () => { try { const r=await fetch(`${API}/api/market-data/status`); if(r.ok) setMarketDataStatus(await r.json()); } catch {} };
   const discoverUniverse = async()=>{setUniverseBusy(true);setError("");try{const query=universeSearch.trim();const r=await fetch(`${API}/api/universe/discover?limit=200${query?`&search=${encodeURIComponent(query)}`:""}`);const d=await r.json();if(!r.ok)throw new Error(d.detail||"Universe discovery failed.");const existing=new Set(strategy.universe);const fresh=(d.candidates||[]).filter((c:any)=>!existing.has(c.ticker));setUniverseCandidates(fresh);setUniverseSelected(fresh.slice(0,30).map((c:any)=>c.ticker));setUniverseInfo(d);setMessage(query?`Search found ${d.total_qualified} matching public issuers; ${fresh.length} are not already in your universe.`:`Universe discovery found ${d.total_qualified} preliminary candidates; ${fresh.length} are not already in your universe.`);}catch(e:any){setError(e.message||"Universe discovery failed.");}finally{setUniverseBusy(false);}};
   const addDiscoveredToUniverse=()=>{const additions=universeSelected.filter(t=>!strategy.universe.includes(t));const merged=Array.from(new Set([...strategy.universe,...additions]));setStrategy(s=>({...s,universe:merged}));setTickerText(merged.join(", "));setSaved(false);setMessage(`${additions.length} stocks added to the draft universe. Save settings, then run a screen to evaluate them.`);};
+
+  const loadUniverseScores=async(refresh=false)=>{
+    setUniverseScoresBusy(true);setError("");
+    try{
+      if(refresh && strategy.universe.length){
+        setMessage(`Refreshing ${strategy.universe.length} universe stocks in batches…`);
+        for(let i=0;i<strategy.universe.length;i+=400){
+          const chunk=strategy.universe.slice(i,i+400);
+          await requestPriceRefresh(chunk,msg=>setMessage(msg));
+        }
+      }
+      const r=await fetch(`${API}/api/universe/score`);
+      const d=await r.json();if(!r.ok)throw new Error(d.detail||"Universe scoring failed.");
+      setUniverseRows(d.rows||[]);
+      setMessage(`Loaded scores for ${d.rows?.length||0} universe stocks.`);
+      await refreshMarketDataStatus();
+    }catch(e:any){setError(e.message||"Could not load universe scores.");}
+    finally{setUniverseScoresBusy(false);}
+  };
+  const addUniverseStock=async(row:any)=>{
+    const rec=row.recommendation||{ticker:row.ticker,name:row.name||row.ticker,price:row.price||0,
+      score:row.score||0,category:"Manual",entry:row.entry||row.price||0,stop:row.stop||0,target:row.target||0,
+      upside_pct:row.upside_pct||0,downside_pct:row.downside_pct||0,reward_risk:row.reward_risk||0,
+      shares:0,allocation:0,planned_loss:0,factors:row.factors||{},data_as_of:row.data_as_of||null,
+      selection_summary:"Manually added from the full universe; not necessarily a recommendation."};
+    await addToStrategy({ticker:row.ticker,...rec} as Candidate);
+  };
 
   const load = async () => {
     setLoading(true); setError("");
@@ -213,7 +244,7 @@ function App() {
           <div className="subsection"><h3>Cash activity</h3>{cash?.transactions?.length?cash.transactions.map((t:any)=><div className="versionRow" key={t.id}><span><b>{t.action.replaceAll("_"," ").replace(/^./, (x:string)=>x.toUpperCase())} · {money(t.amount)}</b><small>{new Date(t.created_at).toLocaleString()} {t.note?`· ${t.note}`:""}</small></span><span><b>{money(t.total_after-t.reserved_after)} available</b><small>{money(t.reserved_after)} reserved</small></span></div>):<p className="muted">Loading cash history…</p>}</div>
           <div className="riskNote"><ShieldCheck size={16}/>Cash movements are separate from stock purchases. Available cash will be reduced by purchases when trade tracking is enabled; reserves cannot be allocated to recommendations.</div>
         </section>}
-        {tab==="Strategy Settings"&&<div className="strategySubnav">{(["Settings","Backtesting","Strategy Lab"] as const).map(section=><button key={section} className={strategySection===section?"active":""} onClick={()=>setStrategySection(section)}>{section}</button>)}</div>}
+        {tab==="Strategy Settings"&&<div className="strategySubnav">{(["Settings","Backtesting","Strategy Lab","Universe"] as const).map(section=><button key={section} className={strategySection===section?"active":""} onClick={()=>setStrategySection(section)}>{section}</button>)}</div>}
         {tab==="Strategy Settings"&&strategySection==="Settings"&&<section className="panel settings">
           <div className="sectionTitle"><div><div className="eyebrow">YOUR INVESTMENT RULES</div><h2>Strategy settings</h2><p>Just three settings. Atlas automatically optimizes the scoring model and applies it when data supports it.</p></div></div>
           <div className="settingsGrid">
@@ -223,6 +254,29 @@ function App() {
           </div>
           <div className="riskNote"><ShieldCheck size={16}/>Optimization is automatic. Your investment window, planned loss and target return guide recommendations and position sizing. Changes apply to new recommendations; existing positions are never silently changed.</div>
           <div className="settingsActions"><button className="primaryButton" onClick={async()=>{setLoading(true);try{const universe=tickerText.split(/[\s,;]+/).map(x=>x.trim().toUpperCase()).filter(Boolean);let next={...strategy,universe};const opt=await fetch(`${API}/api/strategy/optimize`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy:next})});if(opt.ok){const result=await opt.json();if(result.weights){next={...next,weights:result.weights};setOptimization(result);}}const r=await fetch(`${API}/api/strategies`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(next)});if(!r.ok)throw new Error(await r.text());setStrategy(next);setSaved(true);setMessage("Settings saved; automatic optimization applied where historical data permits.");}catch(e:any){setError(e.message||"Could not save settings.");}finally{setLoading(false);}await screen();}} disabled={loading}>Save settings</button></div>
+        </section>}
+        {tab==="Strategy Settings"&&strategySection==="Universe"&&<section className="panel universeScoresPanel">
+          <div className="sectionTitle universeScoreHeading"><div><div className="eyebrow">FULL UNIVERSE</div><h2>Universe scores & price potential</h2><p>All configured stocks, including those filtered out of recommendations.</p></div><button className="secondaryButton" onClick={()=>loadUniverseScores(true)} disabled={universeScoresBusy}><RefreshCw size={15} className={universeScoresBusy?"spin":""}/>{universeScoresBusy?"Refreshing…":"Refresh universe"}</button></div>
+          <div className="universeScoreControls">
+            <label>Filter<select value={universeFilter} onChange={e=>setUniverseFilter(e.target.value)}><option>All</option><option>Qualified</option><option>Filtered</option><option>Missing data</option></select></label>
+            <label>Sort<select value={universeSort} onChange={e=>setUniverseSort(e.target.value)}><option value="score">Score</option><option value="upside">Upside</option><option value="downside">Downside</option><option value="ticker">Ticker</option></select></label>
+            <button className="secondaryButton" onClick={()=>loadUniverseScores(false)} disabled={universeScoresBusy}>{universeScoresBusy?"Loading…":"Load scores"}</button>
+          </div>
+          <div className="universeScoreList">{[...universeRows]
+            .filter(row=>universeFilter==="All"||(universeFilter==="Missing data"?row.status==="Missing data":row.status===universeFilter))
+            .sort((a,b)=>universeSort==="ticker"?a.ticker.localeCompare(b.ticker):universeSort==="upside"?(b.upside_pct??-999)-(a.upside_pct??-999):universeSort==="downside"?(a.downside_pct??999)-(b.downside_pct??999):(b.score??-1)-(a.score??-1))
+            .map(row=><div className="universeScoreRow" key={row.ticker}>
+              <div className="universeTicker"><b>{row.ticker}</b><small>{row.name}</small></div>
+              <div className="universeMetric"><small>SCORE</small><b>{row.score==null?"—":row.score.toFixed(0)}</b></div>
+              <div className="universeMetric"><small>PRICE</small><b>{row.price==null?"—":money(row.price)}</b></div>
+              <div className="universeMetric positive"><small>UPSIDE</small><b>{row.upside_pct==null?"—":pct(row.upside_pct)}</b></div>
+              <div className="universeMetric negative"><small>DOWNSIDE</small><b>{row.downside_pct==null?"—":pct(row.downside_pct)}</b></div>
+              <div className="universeStatus"><span className={row.status==="Qualified"?"qualified":row.status==="Filtered"?"filtered":"missing"}>{row.status}</span><small>{row.reason}</small></div>
+              <button className="universeAddButton" onClick={()=>addUniverseStock(row)} disabled={selectedStocks.some(s=>s.ticker===row.ticker)}>{selectedStocks.some(s=>s.ticker===row.ticker)?"In My Strategy":"Add to My Strategy"}</button>
+            </div>)}
+            {!universeRows.length&&!universeScoresBusy&&<div className="empty">Select Load scores to evaluate your configured universe.</div>}
+          </div>
+          <p className="muted">Upside/downside are measured from current price to Atlas's calculated target/stop. Adding a filtered stock is a manual choice, not a recommendation.</p>
         </section>}
         {tab==="Strategy Settings"&&strategySection==="Backtesting"&&<section className="panel settings"><div className="sectionTitle"><div><div className="eyebrow">HISTORICAL VALIDATION</div><h2>Test the current strategy</h2><p>Uses the selected ticker universe and available historical price data. Results are historical simulations, not forecasts.</p></div></div><button className="primaryButton" onClick={runBacktest} disabled={loading}><BarChart3 size={16}/>Run 2-year backtest</button>{backtest&&<div className="backtestResults"><div className="metricsGrid"><Metric label="TRADES SIMULATED" value={backtest.trades} /><Metric label="WIN RATE" value={`${backtest.win_rate}%`}/><Metric label="AVERAGE RETURN" value={`${backtest.average_return}%`}/><Metric label="MAX DRAWDOWN" value={`${backtest.max_drawdown}%`}/></div><p>{backtest.note}</p><p className="muted">Backtest assumes end-of-day signals, next-session execution, configured stop/target rules, and excludes taxes. Slippage/fees are parameterized estimates.</p></div>}</section>}
         {tab==="Strategy Settings"&&strategySection==="Strategy Lab"&&<section className="panel settings">

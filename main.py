@@ -1318,6 +1318,67 @@ def start_daily_market_data_scheduler():
     thread.start()
 
 
+
+
+@app.get("/api/universe/score")
+def score_full_universe():
+    """Score all configured symbols, not just recommendation-qualified names."""
+    _, strategy = current_strategy()
+    symbols = list(dict.fromkeys(str(x).strip().upper() for x in strategy.get("universe", []) if str(x).strip()))
+    histories, data_status = fetch_market_histories(list(dict.fromkeys(["SPY"] + symbols)), period="1y", min_observations=80)
+    spy = histories.get("SPY")
+    benchmark_return = None
+    if spy is not None and len(spy["Close"].dropna()) > 60:
+        close = spy["Close"].dropna()
+        benchmark_return = pct_change(float(close.iloc[-1]), float(close.iloc[-61]))
+    market = classify_market_regime(spy) if spy is not None else {"regime":"unknown"}
+    effective = dict(strategy)
+    effective["weights"] = weights_for_regime(market.get("regime","unknown"), strategy.get("weights"))
+    quote_rows = []
+    with engine.connect() as conn:
+        quote_rows = conn.execute(text("SELECT ticker,price,quote_timestamp,fetched_at FROM market_quote_cache")).all()
+    quote_map = {}
+    now = datetime.now(timezone.utc)
+    for q in quote_rows:
+        try:
+            stamp = datetime.fromisoformat(str(q[2]).replace("Z","+00:00"))
+            fetched = datetime.fromisoformat(str(q[3]).replace("Z","+00:00"))
+            if stamp.tzinfo is None: stamp=stamp.replace(tzinfo=timezone.utc)
+            if fetched.tzinfo is None: fetched=fetched.replace(tzinfo=timezone.utc)
+            if (now-stamp).total_seconds() <= 18*3600 and (now-fetched).total_seconds() <= 18*3600:
+                quote_map[q[0]] = float(q[1])
+        except Exception:
+            pass
+    rows = []
+    for ticker in symbols:
+        hist = histories.get(ticker)
+        if hist is None or len(hist) < 80:
+            rows.append({"ticker":ticker,"name":COMPANY_PROFILES.get(ticker,{}).get("name",ticker),
+                         "status":"Missing data","reason":"Price history is missing or still queued.",
+                         "score":None,"price":None,"upside_pct":None,"downside_pct":None,"recommended":False})
+            continue
+        try:
+            c = score_candidate(ticker,hist,{},effective,benchmark_return)
+            price = quote_map.get(ticker,c["price"])
+            reasons=[]
+            if c["price"] < strategy["min_price"]: reasons.append(f"Price below ${strategy['min_price']:g}")
+            if c["_avg_volume"] < strategy["min_avg_volume"]: reasons.append(f"Average volume below {strategy['min_avg_volume']:,}")
+            if c["_atr_pct"] > strategy["max_atr_pct"]: reasons.append(f"ATR volatility above {strategy['max_atr_pct']:g}%")
+            if c["score"] < strategy["min_score"]: reasons.append(f"Score below {strategy['min_score']:g}")
+            rows.append({"ticker":ticker,"name":c["name"],"status":"Qualified" if not reasons else "Filtered",
+                "reason":"Meets current filters" if not reasons else " · ".join(reasons),
+                "score":c["score"],"price":round(price,2),"entry":c["entry"],"stop":c["stop"],"target":c["target"],
+                "upside_pct":round((c["target"]/price-1)*100,2) if price else None,
+                "downside_pct":round((c["stop"]/price-1)*100,2) if price else None,
+                "reward_risk":c["reward_risk"],"data_as_of":c["data_as_of"],
+                "factors":c["factors"],"recommended":not reasons,
+                "recommendation":{k:v for k,v in c.items() if not k.startswith("_")}})
+        except Exception as exc:
+            rows.append({"ticker":ticker,"name":ticker,"status":"Calculation error","reason":str(exc)[:160],
+                "score":None,"price":None,"upside_pct":None,"downside_pct":None,"recommended":False})
+    rows.sort(key=lambda x:(x["score"] is None,-(x["score"] or 0),x["ticker"]))
+    return {"rows":rows,"total":len(rows),"market_regime":market.get("regime","unknown"),"market_data":data_status}
+
 @app.get("/api/market-data/status")
 def market_data_status():
     with engine.connect() as conn:
