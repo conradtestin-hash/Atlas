@@ -830,4 +830,7 @@ body {
 .strategyScorePill .scoreTooltipTrigger{align-items:flex-start;padding:0}
 .strategyScorePill .scoreTooltipTrigger>span{font:700 17px Manrope,sans-serif}
 .universeMetric .scoreTooltipTrigger{align-items:flex-start;padding:0}
-@media(max-width:760px){.scoreTooltipPanel{left:auto;right:-8px;transform:none}.scoreTooltipPanel:before{left:auto;right:20px}}
+@media(max-width:760px){
+ .scoreTooltipPanel{position:fixed;top:50%;left:50%;right:auto;transform:translate(-50%,-50%);width:calc(100vw - 28px);max-width:420px;max-height:72vh;overflow-y:auto;overscroll-behavior:contain;padding:16px}
+ .scoreTooltipPanel:before{display:none}
+}

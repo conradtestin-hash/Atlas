@@ -310,18 +310,27 @@ function Metric({label,value}:{label:string;value:string|number}){return <div cl
 function ScoreTooltip({score,ticker,factors,summary,reasons}:{score:number;ticker:string;factors?:Record<string,number>;summary?:string;reasons?:string[]}){
   const [open,setOpen]=useState(false);
   const factorLabels:Record<string,string>={momentum:"Momentum",relative_strength:"Relative strength",quality:"Quality",valuation:"Valuation",risk:"Risk",liquidity:"Liquidity"};
-  const entries=Object.entries(factors||{}).filter(([key,value])=>factorLabels[key]&&Number.isFinite(Number(value)));
+  const entries=Object.entries(factors||{}).filter(([key,value])=>factorLabels[key]&&Number.isFinite(Number(value))).sort((a,b)=>Number(b[1])-Number(a[1]));
+  const strongest=entries.filter(([,value])=>Number(value)>=60).slice(0,2);
+  const weakest=entries.filter(([,value])=>Number(value)<45).slice(-2).reverse();
+  const describe=(value:number)=>value>=70?"strong":value>=60?"positive":value>=50?"middle-range":value>=40?"soft":"weak";
+  const plainEnglish=entries.length
+    ? `${strongest.length?`The strongest signals are ${strongest.map(([key,value])=>`${factorLabels[key]} (${describe(Number(value))}, ${Number(value).toFixed(0)}/100)`).join(" and ")}.`:"No factor stands out as a strong positive."} ${weakest.length?`The main areas holding the score back are ${weakest.map(([key,value])=>`${factorLabels[key]} (${describe(Number(value))}, ${Number(value).toFixed(0)}/100)`).join(" and ")}.`:"There are no especially weak factor readings."} Atlas combines these factor readings using the active strategy weights to produce the overall score.`
+    : "Factor-level data is not available for this row, so Atlas cannot explain which individual signals drove the score. The displayed score is the overall screening result.";
   return <span className="scoreTooltipWrap">
     <button type="button" className="scoreTooltipTrigger" aria-label={`Explain ${ticker} score`} aria-expanded={open} onClick={()=>setOpen(v=>!v)}>
       <span>{Number(score||0).toFixed(0)}</span><small> SCORE <span className="scoreInfoMark">ⓘ</span></small>
     </button>
     {open&&<div className="scoreTooltipPanel" role="dialog" aria-label={`${ticker} score explanation`}>
-      <div className="scoreTooltipHead"><b>{ticker} · Score breakdown</b><button type="button" aria-label="Close score explanation" onClick={()=>setOpen(false)}>×</button></div>
+      <div className="scoreTooltipHead"><b>{ticker} · Why this score?</b><button type="button" aria-label="Close score explanation" onClick={()=>setOpen(false)}>×</button></div>
       <div className="scoreTooltipValue">{Number(score||0).toFixed(0)}<small> / 100</small></div>
-      <p>{summary||`${ticker} received a composite score of ${Number(score||0).toFixed(1)} based on Atlas's weighted quantitative factors.`}</p>
-      {entries.length>0&&<div className="scoreFactorList">{entries.map(([key,value])=><div key={key}><span>{factorLabels[key]}</span><b>{Number(value).toFixed(0)} / 100</b></div>)}</div>}
-      {!!reasons?.length&&<><div className="scoreTooltipSubhead">What influenced the score</div><ul>{reasons.slice(0,5).map((reason,i)=><li key={i}>{reason}</li>)}</ul></>}
-      <small className="scoreTooltipFoot">A relative screening score, not a probability of return or a guarantee of performance.</small>
+      <div className="scoreTooltipSubhead">Scoring summary</div>
+      <p>{summary||`${ticker} earned an overall score of ${Number(score||0).toFixed(1)} out of 100 from Atlas's weighted quantitative screening factors.`}</p>
+      <div className="scoreTooltipSubhead">Plain-English explanation</div>
+      <p>{plainEnglish}</p>
+      {entries.length>0&&<><div className="scoreTooltipSubhead">Factor scores</div><div className="scoreFactorList">{entries.map(([key,value])=><div key={key}><span>{factorLabels[key]}</span><b>{Number(value).toFixed(0)} / 100</b></div>)}</div></>}
+      {!!reasons?.length&&<><div className="scoreTooltipSubhead">Selection notes</div><ul>{reasons.slice(0,5).map((reason,i)=><li key={i}>{reason}</li>)}</ul></>}
+      <small className="scoreTooltipFoot">This is a relative screening score, not a probability of return or a guarantee of performance. Factor readings are combined using the active strategy weights.</small>
     </div>}
   </span>;
 }
