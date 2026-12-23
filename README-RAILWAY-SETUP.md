@@ -114,3 +114,8 @@ The My Strategy section header now uses a dedicated responsive grid. On mobile, 
 ## Universe tab visibility correction
 
 The Strategy navigation now explicitly includes a fourth subtab named **Universe** beside Settings, Backtesting and Strategy Lab. It is rendered under the Strategy navigation item and displays the full-universe score list. This correction also adds the `/api/universe/score` backend endpoint required by the page.
+
+
+## Universe score list location
+
+The full-universe score and price-potential list is located in the **Watchlist** bottom-navigation tab, below Auto-build your universe and above the Current Universe ticker list. It is no longer a subtab under Strategy Settings. The list retains score, current price, upside, downside, qualification status, sorting/filtering, refresh, and Add to My Strategy actions.
