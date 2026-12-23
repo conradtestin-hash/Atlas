@@ -206,7 +206,11 @@ function App() {
   };
   const saveStrategy = async () => {
     try {
-      const payload={...strategy,universe:tickerText.split(/[\s,;]+/).map(x=>x.trim().toUpperCase()).filter(Boolean)};
+      const payload={...strategy,
+        horizon_days:Number(strategy.horizon_days)||42,
+        max_loss_pct:Number(strategy.max_loss_pct)||5,
+        target_return_pct:Number(strategy.target_return_pct)||5,
+        universe:tickerText.split(/[\s,;]+/).map(x=>x.trim().toUpperCase()).filter(Boolean)};
       const r=await fetch(`${API}/api/strategies`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
       const d=await r.json(); if(!r.ok) throw new Error(d.detail||"Could not save.");
       setStrategy(d.strategy); setTickerText(d.strategy.universe.join(", ")); setSaved(true); setMessage(`Saved strategy version ${d.version}.`); await getVersions();
@@ -252,9 +256,9 @@ function App() {
         {tab==="Strategy Settings"&&strategySection==="Settings"&&<section className="panel settings">
           <div className="sectionTitle"><div><div className="eyebrow">YOUR INVESTMENT RULES</div><h2>Strategy settings</h2><p>Just three settings. Atlas automatically optimizes the scoring model and applies it when data supports it.</p></div></div>
           <div className="settingsGrid">
-            <Field label="Investment window (trading days)"><input type="number" min="5" max="252" value={strategy.horizon_days} onChange={e=>update("horizon_days",+e.target.value)}/></Field>
-            <Field label="Planned maximum loss (%)"><input type="number" min="0.5" max="30" step="0.5" value={strategy.max_loss_pct} onChange={e=>update("max_loss_pct",+e.target.value)}/></Field>
-            <Field label="Target return (%)"><input type="number" min="1" max="100" step="0.5" value={strategy.target_return_pct} onChange={e=>update("target_return_pct",+e.target.value)}/></Field>
+            <Field label="Investment window (trading days)"><input type="number" min="5" max="252" value={strategy.horizon_days??""} onChange={e=>update("horizon_days",e.target.value===""?"":Number(e.target.value))}/></Field>
+            <Field label="Planned maximum loss (%)"><input type="number" min="0.5" max="30" step="0.5" value={strategy.max_loss_pct??""} onChange={e=>update("max_loss_pct",e.target.value===""?"":Number(e.target.value))}/></Field>
+            <Field label="Target return (%)"><input type="number" min="1" max="100" step="0.5" value={strategy.target_return_pct??""} onChange={e=>update("target_return_pct",e.target.value===""?"":Number(e.target.value))}/></Field>
           </div>
           <div className="riskNote"><ShieldCheck size={16}/>Optimization is automatic. Your investment window, planned loss and target return guide recommendations and position sizing. Changes apply to new recommendations; existing positions are never silently changed.</div>
           <div className="settingsActions"><button className="primaryButton" onClick={async()=>{setLoading(true);try{const universe=tickerText.split(/[\s,;]+/).map(x=>x.trim().toUpperCase()).filter(Boolean);let next={...strategy,universe};const opt=await fetch(`${API}/api/strategy/optimize`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy:next})});if(opt.ok){const result=await opt.json();if(result.weights && result.holdout_improved && (result.holdout_periods||0)>=2){next={...next,weights:result.weights};setOptimization(result);}}const r=await fetch(`${API}/api/strategies`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(next)});if(!r.ok)throw new Error(await r.text());setStrategy(next);setSaved(true);setMessage("Settings saved; automatic optimization applied where historical data permits.");}catch(e:any){setError(e.message||"Could not save settings.");}finally{setLoading(false);}await screen();}} disabled={loading}>Save settings</button></div>

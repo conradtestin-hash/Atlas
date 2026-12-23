@@ -873,3 +873,65 @@ body {
 .strategyAdviceIdentity small,.strategyAdviceAction small,.strategyAdviceQuantity small{font-size:11px;line-height:1.4;color:var(--muted,#94a3b8)}
 .strategyAdviceQuantity b{font-size:14px}
 @media(max-width:640px){.strategyAdvicePanel{padding:13px}.strategyAdviceRow{grid-template-columns:1fr auto;gap:8px}.strategyAdviceAction{grid-column:1/-1;grid-row:2}.strategyAdviceQuantity{align-items:flex-end}}
+
+
+/* Recommendations: spacious card layout aligned with My Strategy */
+.candidateWrap{padding:16px;margin:0 0 16px;border:1px solid #263b49;border-radius:16px;background:linear-gradient(155deg,rgba(17,31,43,.96),rgba(11,21,31,.98));overflow:hidden}
+.candidateWrap .candidate{display:grid;grid-template-columns:34px minmax(0,1fr) 82px;gap:14px;align-items:center;padding:4px 0 15px;border:0}
+.candidateWrap .candidateName{min-width:0}
+.candidateWrap .candidateName b{font-size:22px;line-height:1.1}
+.candidateWrap .candidateName small{font-size:12px;line-height:1.35;overflow-wrap:anywhere}
+.candidateWrap .rank{width:34px;height:34px;border-radius:11px;font-size:13px}
+.candidateWrap .scoreBox{grid-column:3;grid-row:1;text-align:center;padding:12px 8px;border:1px solid #285b4b;border-radius:13px;background:#102a23}
+.candidateWrap .scoreBox b{font-size:21px}
+.candidateWrap .scoreBox small{font-size:9px}
+.candidateWrap .priceAndOutcomes{grid-column:1/-1;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:10px;width:100%;min-width:0}
+.candidateWrap .pricePill{box-sizing:border-box;width:100%;min-width:0;margin:0;padding:13px 14px;background:#0b1721;border-color:#2b4050;box-shadow:none}
+.candidateWrap .pricePill>span,.candidateWrap .priceOutcome>span{font-size:9px;line-height:1.35;letter-spacing:.45px}
+.candidateWrap .pricePill>b{font-size:21px}
+.candidateWrap .pricePill>small{display:block;max-width:100%;font-size:10px;line-height:1.35;white-space:normal;overflow-wrap:anywhere;word-break:normal}
+.candidateWrap .priceOutcomes{display:grid;grid-template-columns:1fr 1fr;gap:9px;min-width:0}
+.candidateWrap .priceOutcome{display:flex;flex-direction:column;justify-content:center;gap:8px;min-width:0;padding:13px;border:1px solid #2b4050;border-radius:12px;background:#0b1721}
+.candidateWrap .priceOutcome>b{font-size:20px}
+.candidateWrap .levels{grid-column:1/-1;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:0;padding:14px;border:1px solid #2b4050;border-radius:12px;background:#0b1721}
+.candidateWrap .levels span{font-size:11px}
+.candidateWrap .levels b{font-size:16px}
+.candidateWrap .candidateStats{display:none}
+.candidateWrap .researchToggle{margin-top:0;padding:16px 4px 5px;background:transparent;font-size:12px;color:#a8b8c6}
+.candidateWrap .researchDetails{font-size:12px;border-radius:0 0 10px 10px}
+.candidateWrap .candidateName{grid-column:2;grid-row:1}
+.candidateWrap .candidateWrap{margin-bottom:0}
+.candidateList{display:grid;gap:0}
+.universeScoreList{display:grid;gap:12px}
+.universeScoreRow{grid-template-columns:minmax(0,1.4fr) repeat(2,minmax(0,.8fr));gap:12px;padding:16px;border-radius:14px;background:linear-gradient(150deg,rgba(17,31,43,.94),rgba(11,21,31,.98))}
+.universeTicker{grid-column:1/-1;padding-bottom:10px;border-bottom:1px solid #263b49}
+.universeTicker b{font-size:18px}
+.universeMetric{padding:10px;border:1px solid #263b49;border-radius:10px;background:#0b1721}
+.universeMetric small{font-size:9px;letter-spacing:.5px}
+.universeMetric b{font-size:17px}
+.universeStatus{grid-column:1/-1;display:grid;gap:6px;padding:10px 2px}
+.universeStatus small{font-size:11px}
+.universeAddButton{grid-column:1/-1;width:100%;min-height:44px}
+@media(min-width:900px){
+ .candidateWrap .candidate{grid-template-columns:34px minmax(130px,1fr) minmax(270px,2fr) 82px}
+ .candidateWrap .priceAndOutcomes{grid-column:3;grid-row:1/3;grid-template-columns:1fr 1.4fr}
+ .candidateWrap .levels{grid-column:1/-1}
+ .candidateWrap .candidateName{grid-column:2;grid-row:1}
+ .candidateWrap .scoreBox{grid-column:4;grid-row:1}
+}
+@media(max-width:560px){
+ .candidateWrap{padding:13px;border-radius:14px}
+ .candidateWrap .candidate{grid-template-columns:30px minmax(0,1fr) 70px;gap:9px}
+ .candidateWrap .candidateName b{font-size:20px}
+ .candidateWrap .scoreBox{padding:10px 5px}
+ .candidateWrap .priceAndOutcomes{grid-template-columns:minmax(0,1fr) minmax(0,1.7fr);gap:7px}
+ .candidateWrap .pricePill{padding:10px}
+ .candidateWrap .pricePill>b{font-size:18px}
+ .candidateWrap .priceOutcomes{gap:6px}
+ .candidateWrap .priceOutcome{padding:9px 8px}
+ .candidateWrap .priceOutcome>b{font-size:17px}
+ .candidateWrap .levels{padding:11px;gap:7px}
+ .candidateWrap .levels b{font-size:14px}
+ .universeScoreRow{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;padding:13px}
+ .universeMetric{padding:9px}
+}
