@@ -158,6 +158,13 @@ def init_db():
             id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, strategy_name TEXT NOT NULL,
             results TEXT NOT NULL
         )"""))
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS prediction_snapshots (
+            id INTEGER PRIMARY KEY, screen_run_id INTEGER NOT NULL, ticker TEXT NOT NULL,
+            signal_date TEXT NOT NULL, entry_price REAL NOT NULL, score REAL NOT NULL,
+            factors TEXT NOT NULL, weights TEXT NOT NULL, regime TEXT NOT NULL,
+            strategy_version INTEGER, created_at TEXT NOT NULL,
+            UNIQUE(screen_run_id,ticker)
+        )"""))
         # Shared across replicas when DATABASE_URL points to PostgreSQL.
         conn.execute(text("""CREATE TABLE IF NOT EXISTS market_price_cache (
             ticker TEXT NOT NULL, price_date TEXT NOT NULL,
@@ -1554,6 +1561,31 @@ def add_strategy_stock(payload:dict[str,Any]):
         conn.execute(text("INSERT INTO strategy_selected_stocks(ticker,added_at,recommendation) VALUES (:t,:d,:r) ON CONFLICT(ticker) DO UPDATE SET recommendation=excluded.recommendation"),{"t":ticker,"d":datetime.now(timezone.utc).isoformat(),"r":json.dumps(recommendation)})
     return get_strategy_stocks()
 
+@app.post("/api/strategy/stocks/{ticker}/recommendation")
+def update_strategy_recommendation(ticker: str, payload: dict[str, Any]):
+    ticker = ticker.strip().upper()
+    recommendation = payload.get("recommendation") or {}
+    if str(recommendation.get("ticker", "")).upper() != ticker:
+        raise HTTPException(422, "Recommendation ticker does not match the selected stock.")
+    with engine.begin() as conn:
+        row = conn.execute(text("SELECT recommendation FROM strategy_selected_stocks WHERE ticker=:t"), {"t": ticker}).first()
+        if not row:
+            raise HTTPException(404, "Stock is not in My Strategy.")
+        current = json.loads(row[0] or "{}")
+        history = list(current.get("level_history") or [])
+        history.append({
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "entry": current.get("entry"), "stop": current.get("stop"),
+            "target": current.get("target"), "score": current.get("score"),
+            "data_as_of": current.get("data_as_of")
+        })
+        updated = dict(recommendation)
+        updated["level_history"] = history[-20:]
+        updated["recommendation_updated_at"] = datetime.now(timezone.utc).isoformat()
+        conn.execute(text("UPDATE strategy_selected_stocks SET recommendation=:r WHERE ticker=:t"),
+                     {"r": json.dumps(updated), "t": ticker})
+    return get_strategy_stocks()
+
 @app.delete("/api/strategy/stocks/{ticker}")
 def remove_strategy_stock(ticker:str):
     with engine.begin() as conn: conn.execute(text("DELETE FROM strategy_selected_stocks WHERE ticker=:t"),{"t":ticker.upper()})
@@ -1732,8 +1764,30 @@ def screen(payload:dict[str,Any]):
     version,_=current_strategy()
     with engine.begin() as conn:
         next_id = int(conn.execute(text("SELECT COALESCE(MAX(id),0)+1 FROM screen_runs")).scalar())
+        screen_created = datetime.now(timezone.utc).isoformat()
         conn.execute(text("INSERT INTO screen_runs(id,strategy_version,created_at,results) VALUES (:id,:v,:d,:r)"),
-                     {"id":next_id,"v":version,"d":datetime.now(timezone.utc).isoformat(),"r":json.dumps(result)})
+                     {"id":next_id,"v":version,"d":screen_created,"r":json.dumps(result)})
+        # Persist the exact recommendation snapshot so future outcomes can be
+        # evaluated against the price and factors known at the signal date.
+        candidates = result.get("primary", []) + result.get("alternates", []) + result.get("speculative", [])
+        effective_weights = result.get("effective_weights") or strategy.get("weights", {})
+        regime_label = (result.get("market_regime") or {}).get("regime", "unknown")
+        for candidate in candidates:
+            ticker = str(candidate.get("ticker", "")).upper()
+            price = candidate.get("price")
+            as_of = str(candidate.get("data_as_of") or screen_created)[:10]
+            if not ticker or not price or float(price) <= 0:
+                continue
+            snap_id = int(conn.execute(text("SELECT COALESCE(MAX(id),0)+1 FROM prediction_snapshots")).scalar())
+            conn.execute(text("""INSERT INTO prediction_snapshots
+                (id,screen_run_id,ticker,signal_date,entry_price,score,factors,weights,regime,strategy_version,created_at)
+                SELECT :id,:run,:ticker,:date,:price,:score,:factors,:weights,:regime,:version,:created
+                WHERE NOT EXISTS (SELECT 1 FROM prediction_snapshots
+                    WHERE ticker=:ticker AND signal_date=:date AND score=:score AND weights=:weights)
+                ON CONFLICT(screen_run_id,ticker) DO NOTHING"""),
+                {"id":snap_id,"run":next_id,"ticker":ticker,"date":as_of,"price":float(price),
+                 "score":float(candidate.get("score",0)),"factors":json.dumps(candidate.get("factors",{})),
+                 "weights":json.dumps(effective_weights),"regime":regime_label,"version":version,"created":screen_created})
     return result
 
 
@@ -1757,6 +1811,165 @@ def portfolio_metrics(period_returns):
         "win_rate_pct": round(float((arr > 0).mean()) * 100, 1),
         "sharpe": round(sharpe, 2) if sharpe is not None else None
     }
+
+@app.get("/api/learning/analytics")
+def learning_analytics():
+    """Evaluate saved recommendation snapshots against later cached closes."""
+    horizons = [21, 42, 63]
+    with engine.connect() as conn:
+        rows = conn.execute(text("""SELECT id,ticker,signal_date,entry_price,score,factors,weights,regime,created_at
+            FROM prediction_snapshots ORDER BY id DESC LIMIT 5000""")).all()
+    outcomes = []
+    tickers = list(dict.fromkeys(str(row[1]) for row in rows))
+    price_map = {}
+    if tickers:
+        params = {f"t{i}": ticker for i, ticker in enumerate(tickers)}
+        placeholders = ",".join(f":t{i}" for i in range(len(tickers)))
+        with engine.connect() as conn:
+            price_rows = conn.execute(text(f"""SELECT ticker,price_date,close FROM market_price_cache
+                WHERE ticker IN ({placeholders}) ORDER BY ticker,price_date ASC"""), params).all()
+        for ticker, day, close in price_rows:
+            price_map.setdefault(ticker, []).append((str(day), float(close)))
+    for row in rows:
+        try:
+            signal = str(row[2])[:10]
+            future = [(day, close) for day, close in price_map.get(row[1], []) if day > signal][:90]
+            item = {"id":row[0],"ticker":row[1],"signal_date":signal,"entry_price":float(row[3]),
+                    "score":float(row[4]),"factors":json.loads(row[5] or "{}"),"weights":json.loads(row[6] or "{}"),
+                    "regime":row[7],"created_at":row[8],"returns":{}}
+            for horizon in horizons:
+                if len(future) >= horizon:
+                    close = float(future[horizon-1][1])
+                    item["returns"][str(horizon)] = round((close / float(row[3]) - 1) * 100, 2)
+                else:
+                    item["returns"][str(horizon)] = None
+            outcomes.append(item)
+        except Exception:
+            continue
+    summary = {}
+    for horizon in horizons:
+        mature = [x for x in outcomes if x["returns"][str(horizon)] is not None]
+        summary[str(horizon)] = {
+            "sample_size":len(mature),
+            "average_return_pct":round(sum(x["returns"][str(horizon)] for x in mature)/len(mature),2) if mature else None,
+            "win_rate_pct":round(sum(x["returns"][str(horizon)]>0 for x in mature)/len(mature)*100,1) if mature else None,
+            "average_spy_relative_pct":None
+        }
+    buckets = []
+    for low, high in [(0,49.99),(50,59.99),(60,69.99),(70,79.99),(80,89.99),(90,100)]:
+        sample = [x for x in outcomes if low <= x["score"] <= high and x["returns"]["42"] is not None]
+        buckets.append({"range":f"{int(low)}–{int(high)}","count":len(sample),
+            "average_return_42d_pct":round(sum(x["returns"]["42"] for x in sample)/len(sample),2) if sample else None,
+            "win_rate_42d_pct":round(sum(x["returns"]["42"]>0 for x in sample)/len(sample)*100,1) if sample else None})
+    return {"snapshots":len(outcomes),"mature_21d":summary["21"]["sample_size"],
+        "mature_42d":summary["42"]["sample_size"],"mature_63d":summary["63"]["sample_size"],
+        "horizons":summary,"score_buckets":buckets,"recent":outcomes[:30],
+        "method":"Forward close-to-close returns from the saved signal price, using the 21st, 42nd and 63rd subsequent cached trading sessions.",
+        "warnings":["Only recommendations generated after prediction tracking was installed are included.",
+            "Outcomes are incomplete until the full horizon has elapsed and the corresponding market history is cached.",
+            "This is an observational diagnostic, not a causal proof that the score predicts returns.",
+            "The current implementation does not yet calculate benchmark-relative returns or model execution costs."]}
+
+
+@app.post("/api/strategy/optimize")
+def optimize_strategy(payload: dict[str, Any]):
+    """Optimize weights on earlier folds, then report a separate later holdout."""
+    try:
+        strategy = StrategyPayload(**payload.get("strategy", {})).model_dump()
+    except Exception as exc:
+        raise HTTPException(422, str(exc))
+    tickers = strategy["universe"][:60]
+    histories, data_status = fetch_market_histories(list(dict.fromkeys(["SPY"] + tickers)), period="2y", min_observations=170)
+    spy = histories.get("SPY")
+    if spy is None or len(spy["Close"].dropna()) < 170:
+        raise HTTPException(502, "Optimization needs at least 170 saved daily SPY observations. Let the market-data queue finish, then retry.")
+    spy_close = spy["Close"].dropna()
+    dates = spy_close.index
+    profiles = []
+    for momentum in range(0, 101, 10):
+        for relative in range(0, 101 - momentum, 10):
+            for risk in range(0, 101 - momentum - relative, 10):
+                profiles.append({"momentum":momentum,"relative_strength":relative,"quality":0,"valuation":0,
+                                 "risk":risk,"liquidity":100-momentum-relative-risk})
+    folds = []
+    for idx in range(126, len(dates)-21, 21):
+        signal, forward = dates[idx], dates[idx+21]
+        benchmark = pct_change(float(spy_close.loc[signal]), float(spy_close.iloc[max(0,idx-60)]))
+        rows = []
+        for ticker in tickers:
+            hist = histories.get(ticker)
+            if hist is None: continue
+            hist = hist.loc[:signal]
+            try:
+                if len(hist)<80: continue
+                c = score_candidate(ticker,hist,{},strategy,benchmark)
+                if c["price"]<strategy["min_price"] or c["_avg_volume"]<strategy["min_avg_volume"] or c["_atr_pct"]>strategy["max_atr_pct"]: continue
+                close = histories[ticker]["Close"].dropna()
+                if signal in close.index and forward in close.index:
+                    rows.append((c,float(close.loc[forward]/close.loc[signal]-1)))
+            except Exception: continue
+        if rows: folds.append(rows)
+    if len(folds)<6:
+        raise HTTPException(502,"Not enough complete historical periods. At least six valid 21-session folds are required for training plus holdout.")
+    split = max(4, int(len(folds)*0.70))
+    split = min(split, len(folds)-2)
+    train_folds, holdout_folds = folds[:split], folds[split:]
+    results=[]
+    for weights in profiles:
+        period_returns=[]
+        for fold in train_folds:
+            ranked=[]
+            for c,fwd in fold:
+                score=sum(c["factors"][k]*weights[k]/100 for k in FACTORS)
+                if score>=strategy["min_score"]: ranked.append((score,fwd))
+            ranked.sort(key=lambda x:x[0],reverse=True)
+            picks=ranked[:strategy["primary_count"]]
+            if picks: period_returns.append(sum(x[1] for x in picks)/len(picks))
+        if len(period_returns)<4: continue
+        metrics=portfolio_metrics(period_returns)
+        objective=((metrics["annualized_return_pct"] or -100)-abs(metrics["max_drawdown_pct"] or 0)*0.65
+                   +((metrics["win_rate_pct"] or 0)-50)*0.10+(metrics["sharpe"] or 0)*1.5)
+        results.append({"weights":weights,"metrics":metrics,"objective_score":round(objective,3),"valid_periods":len(period_returns)})
+    if not results: raise HTTPException(502,"No scoring profile had enough valid training periods.")
+    results.sort(key=lambda x:x["objective_score"],reverse=True)
+    best=results[0]; w=best["weights"]
+    holdout_returns=[]
+    for fold in holdout_folds:
+        ranked=[]
+        for c,fwd in fold:
+            score=sum(c["factors"][k]*w[k]/100 for k in FACTORS)
+            if score>=strategy["min_score"]: ranked.append((score,fwd))
+        ranked.sort(key=lambda x:x[0],reverse=True)
+        picks=ranked[:strategy["primary_count"]]
+        if picks: holdout_returns.append(sum(x[1] for x in picks)/len(picks))
+    holdout_metrics=portfolio_metrics(holdout_returns)
+    baseline_returns=[]
+    for fold in holdout_folds:
+        ranked=[]
+        for c,fwd in fold:
+            score=sum(c["factors"][k]*strategy["weights"][k]/100 for k in FACTORS)
+            if score>=strategy["min_score"]: ranked.append((score,fwd))
+        ranked.sort(key=lambda x:x[0],reverse=True)
+        picks=ranked[:strategy["primary_count"]]
+        if picks: baseline_returns.append(sum(x[1] for x in picks)/len(picks))
+    baseline_metrics=portfolio_metrics(baseline_returns)
+    return {"profile_name":"Atlas train/holdout optimizer","weights":w,"objective_score":best["objective_score"],
+        "metrics":best["metrics"],"valid_periods":best["valid_periods"],"profiles_tested":len(profiles),"profiles_scored":len(results),
+        "training_periods":len(train_folds),"holdout_periods":len(holdout_folds),
+        "holdout_metrics":holdout_metrics,"baseline_holdout_metrics":baseline_metrics,
+        "holdout_improved":(holdout_metrics["total_return_pct"] or -999) > (baseline_metrics["total_return_pct"] or -999),
+        "search_method":"286 weight profiles optimized on the earlier 70% of non-overlapping 21-session folds; the later 30% is held out and never used to select the winning profile.",
+        "explanation":[f"Momentum {w['momentum']}%: weight recent price-trend strength.",
+            f"Relative strength {w['relative_strength']}%: reward outperformance versus SPY.",
+            f"Risk {w['risk']}%: penalize realized volatility and ATR expansion.",
+            f"Liquidity {w['liquidity']}%: favor stronger trading volume.",
+            "Quality and valuation remain at 0% because Atlas has no dependable fundamentals feed."],
+        "caveats":["The holdout is a more honest check, but it is still a small historical sample and may not represent future market conditions.",
+            "The training metrics are selection-biased; judge the candidate profile primarily by the separate holdout comparison.",
+            "Simulation uses daily close-to-close equal-weight returns and excludes trading costs, slippage, taxes and stop execution.",
+            "A historical winner is not proof of future edge; prefer stable results across different market conditions."],
+        "data_warnings":data_status["warnings"],"as_of":datetime.now(timezone.utc).isoformat()}
+
 
 @app.post("/api/strategy-lab")
 def strategy_lab(payload: dict[str, Any]):

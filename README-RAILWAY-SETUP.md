@@ -119,3 +119,20 @@ The Strategy navigation now explicitly includes a fourth subtab named **Universe
 ## Universe score list location
 
 The full-universe score and price-potential list is located in the **Watchlist** bottom-navigation tab, below Auto-build your universe and above the Current Universe ticker list. It is no longer a subtab under Strategy Settings. The list retains score, current price, upside, downside, qualification status, sorting/filtering, refresh, and Add to My Strategy actions.
+
+
+## Atlas prediction tracking and scoring validation
+
+This update adds a historical feedback loop for recommendations:
+
+- Each successful `/api/screen` run stores the exact primary and alternate recommendation snapshot: ticker, signal date, reference price, score, factor values, effective weights, market regime, and strategy version.
+- `/api/learning/analytics` evaluates saved snapshots at 21-, 42-, and 63-trading-session horizons using subsequent cached daily closes. The Learning section displays mature sample counts, average returns, win rates, and 42-session score buckets.
+- Repeated screens with the same ticker, signal date, score, and weights are deduplicated to reduce inflated sample counts.
+- The scoring optimizer now trains on earlier historical folds and reports a separate later holdout comparison against the currently configured weights. Atlas only auto-applies optimized weights when the holdout contains at least two valid periods and the holdout total return beats the baseline.
+- Quality and valuation remain excluded from optimization because Atlas does not currently have a dependable fundamentals data source.
+
+Important interpretation notes:
+- Prediction tracking starts with screens run after this version is deployed; it does not reconstruct historical recommendations.
+- A forward horizon is counted only when the corresponding subsequent cached trading-session closes are available.
+- Current performance analytics are raw close-to-close returns, not benchmark-relative or cost-adjusted returns.
+- Holdout validation reduces, but does not eliminate, overfitting. Small samples and market-regime changes can make results unstable.
