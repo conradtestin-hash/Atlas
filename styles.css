@@ -834,3 +834,27 @@ body {
  .scoreTooltipPanel{position:fixed;top:50%;left:50%;right:auto;transform:translate(-50%,-50%);width:calc(100vw - 28px);max-width:420px;max-height:72vh;overflow-y:auto;overscroll-behavior:contain;padding:16px}
  .scoreTooltipPanel:before{display:none}
 }
+
+
+/* Live position performance summary */
+.livePerformancePanel{margin:0 0 22px;padding:18px 20px;border:1px solid var(--border,rgba(148,163,184,.18));border-radius:16px;background:linear-gradient(145deg,rgba(30,41,59,.46),rgba(15,23,42,.24));}
+.livePerformanceHeading{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;margin-bottom:16px}
+.livePerformanceHeading h3{margin:4px 0 5px;font-size:18px;letter-spacing:-.02em}
+.livePerformanceHeading p{margin:0;color:var(--muted,#94a3b8);font-size:12px;line-height:1.5}
+.livePositionCount{white-space:nowrap;border:1px solid var(--border,rgba(148,163,184,.2));border-radius:999px;padding:5px 10px;color:var(--muted,#aab4c4);font-size:11px}
+.livePerformanceMetrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.livePerformanceMetric{min-width:0;padding:13px 14px;border-radius:12px;background:rgba(15,23,42,.58);border:1px solid rgba(148,163,184,.10)}
+.livePerformanceMetric small{display:block;color:var(--muted,#94a3b8);font-size:10px;font-weight:700;letter-spacing:.07em;margin-bottom:7px}
+.livePerformanceMetric b{font-size:clamp(16px,2vw,22px);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.livePerformanceMetric.positive b,.liveHoldingPnl.positive{color:#34d399}
+.livePerformanceMetric.negative b,.liveHoldingPnl.negative{color:#fb7185}
+.livePerformanceHoldings{margin-top:13px;display:flex;flex-direction:column;gap:0}
+.livePerformanceHolding{display:grid;grid-template-columns:1fr 1fr 1fr;align-items:center;gap:12px;padding:11px 2px;border-top:1px solid rgba(148,163,184,.12)}
+.liveHoldingIdentity,.liveHoldingValue,.liveHoldingPnl{display:flex;flex-direction:column;gap:3px;min-width:0}
+.liveHoldingIdentity b{font-size:13px}.liveHoldingIdentity small,.liveHoldingValue small,.liveHoldingPnl small{font-size:11px;color:var(--muted,#94a3b8)}
+.liveHoldingValue,.liveHoldingPnl{text-align:right}
+.liveHoldingValue b,.liveHoldingPnl b{font-size:13px;font-variant-numeric:tabular-nums}
+.livePerformanceEmpty{margin:12px 0 0;padding:13px;border-radius:10px;background:rgba(15,23,42,.48);color:var(--muted,#94a3b8);font-size:12px;line-height:1.5}
+.livePerformanceFoot{margin:12px 0 0;color:var(--muted,#8491a5);font-size:10px;line-height:1.5}
+@media(max-width:760px){.livePerformancePanel{padding:15px 13px}.livePerformanceMetrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.livePerformanceMetric{padding:11px}.livePerformanceHeading{gap:8px}.livePerformanceHeading p{max-width:260px}.livePerformanceHolding{grid-template-columns:.8fr 1fr 1fr;gap:7px}}
+@media(max-width:390px){.livePerformanceHeading{flex-direction:column}.livePerformanceMetric b{font-size:16px}.livePerformanceHolding{grid-template-columns:.7fr 1fr 1fr}.liveHoldingValue b,.liveHoldingPnl b{font-size:12px}}
