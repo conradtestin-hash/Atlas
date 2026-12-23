@@ -76,6 +76,7 @@ function App() {
   const [universeCandidates,setUniverseCandidates] = useState<any[]>([]);
   const [universeBusy,setUniverseBusy] = useState(false);
   const [universeSelected,setUniverseSelected] = useState<string[]>([]);
+  const [universeAddBusy,setUniverseAddBusy] = useState(false);
   const [universeInfo,setUniverseInfo] = useState<any>(null);
   const [universeSearch,setUniverseSearch] = useState("");
   const [universeRows,setUniverseRows] = useState<any[]>([]);
@@ -122,23 +123,62 @@ function App() {
   const submitCash = async()=>{setCashBusy(true);setError("");try{const r=await fetch(`${API}/api/cash/transaction`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:cashAction,amount:Number(cashAmount),note:cashNote})});const d=await r.json();if(!r.ok)throw new Error(d.detail||"Cash update failed.");setCash(d);setCashNote("");setMessage("Cash ledger updated.");}catch(e:any){setError(e.message||"Cash update failed.");}finally{setCashBusy(false);}};
   const refreshMarketDataStatus = async () => { try { const r=await fetch(`${API}/api/market-data/status`); if(r.ok) setMarketDataStatus(await r.json()); } catch {} };
   const discoverUniverse = async()=>{setUniverseBusy(true);setError("");try{const query=universeSearch.trim();const r=await fetch(`${API}/api/universe/discover?limit=200${query?`&search=${encodeURIComponent(query)}`:""}`);const d=await r.json();if(!r.ok)throw new Error(d.detail||"Universe discovery failed.");const existing=new Set(strategy.universe);const fresh=(d.candidates||[]).filter((c:any)=>!existing.has(c.ticker));setUniverseCandidates(fresh);setUniverseSelected(fresh.slice(0,30).map((c:any)=>c.ticker));setUniverseInfo(d);setMessage(query?`Search found ${d.total_qualified} matching public issuers; ${fresh.length} are not already in your universe.`:`Universe discovery found ${d.total_qualified} preliminary candidates; ${fresh.length} are not already in your universe.`);}catch(e:any){setError(e.message||"Universe discovery failed.");}finally{setUniverseBusy(false);}};
-  const addDiscoveredToUniverse=()=>{const additions=universeSelected.filter(t=>!strategy.universe.includes(t));const merged=Array.from(new Set([...strategy.universe,...additions]));setStrategy(s=>({...s,universe:merged}));setTickerText(merged.join(", "));setSaved(false);setMessage(`${additions.length} stocks added to the draft universe. Save settings, then run a screen to evaluate them.`);};
+  const addDiscoveredToUniverse=async()=>{
+    if(universeAddBusy)return;
+    const selected=[...universeSelected];
+    if(!selected.length){setMessage("Select at least one stock to add.");return;}
+    setUniverseAddBusy(true);setError("");
+    setMessage(`Adding ${selected.length} selected stock${selected.length===1?"":"s"} to your universe…`);
+    try{
+      await new Promise(resolve=>window.setTimeout(resolve,250));
+      const existing=new Set((strategy.universe||[]).map((t:string)=>t.toUpperCase()));
+      const additions=selected.filter(t=>!existing.has(t.toUpperCase()));
+      const merged=Array.from(new Set([...(strategy.universe||[]),...additions]));
+      setStrategy(s=>({...s,universe:merged}));
+      setTickerText(merged.join(", "));
+      setSaved(false);
+      setUniverseSelected([]);
+      setMessage(additions.length
+        ? `Added ${additions.length} stock${additions.length===1?"":"s"} to your draft universe (${merged.length} total). Save settings, then refresh recommendations or load scores to evaluate them.`
+        : "All selected stocks are already in your universe.");
+    }catch(e:any){
+      setError(e.message||"Could not add selected stocks.");
+    }finally{
+      setUniverseAddBusy(false);
+    }
+  };
 
   const loadUniverseScores=async(refresh=false)=>{
+    if(universeScoresBusy)return;
     setUniverseScoresBusy(true);setError("");
     try{
-      if(!saved && tickerText.trim()){
-        setMessage("Your strategy has unsaved changes. Save settings first so universe scores use the updated ticker list.");
-        return;
+      const draftUniverse=Array.from(new Set(tickerText.split(/[\\s,;]+/).map((t:string)=>t.trim().toUpperCase()).filter(Boolean)));
+      if(!draftUniverse.length)throw new Error("Add at least one ticker to your universe first.");
+      // Persist the current editor contents before asking the backend to score.
+      // The score endpoint reads the saved active strategy, not React draft state.
+      const payload={...strategy,
+        horizon_days:Number(strategy.horizon_days)||42,
+        max_loss_pct:Number(strategy.max_loss_pct)||5,
+        target_return_pct:Number(strategy.target_return_pct)||5,
+        universe:draftUniverse};
+      if(!saved || JSON.stringify(draftUniverse)!==JSON.stringify(strategy.universe||[])){
+        setMessage("Saving the updated universe…");
+        const saveResponse=await fetch(`${API}/api/strategies`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+        const savedData=await saveResponse.json();
+        if(!saveResponse.ok)throw new Error(savedData.detail||"Could not save the updated universe.");
+        setStrategy(savedData.strategy||payload);
+        setTickerText((savedData.strategy?.universe||draftUniverse).join(", "));
+        setSaved(true);
       }
-      if(refresh && strategy.universe.length){
-        setMessage(`Refreshing ${strategy.universe.length} universe stocks in batches…`);
-        for(let i=0;i<strategy.universe.length;i+=400){
-          const chunk=strategy.universe.slice(i,i+400);
+      if(refresh){
+        setMessage(`Refreshing prices for ${draftUniverse.length} universe stocks…`);
+        for(let i=0;i<draftUniverse.length;i+=5){
+          const chunk=draftUniverse.slice(i,i+5);
           await requestPriceRefresh(chunk,msg=>setMessage(msg));
         }
       }
-      const r=await fetch(`${API}/api/universe/score`);
+      setMessage("Calculating universe scores…");
+      const r=await fetch(`${API}/api/universe/score`,{cache:"no-store"});
       const d=await r.json();if(!r.ok)throw new Error(d.detail||"Universe scoring failed.");
       setUniverseRows(d.rows||[]);
       setMessage(`Loaded scores for ${d.rows?.length||0} universe stocks.`);
@@ -183,11 +223,23 @@ function App() {
     if(loading)return;
     setLoading(true);setError("");
     try{
-      const activeUniverse=Array.from(new Set((strategy.universe||[]).map((t:string)=>t.trim().toUpperCase()).filter(Boolean)));
+      const activeUniverse=Array.from(new Set(tickerText.split(/[\\s,;]+/).map((t:string)=>t.trim().toUpperCase()).filter(Boolean)));
       if(!activeUniverse.length)throw new Error("Add at least one ticker to your universe before refreshing recommendations.");
-      // Refresh the complete configured universe first, not just the currently
-      // displayed primary/alternate recommendations. This makes newly added
-      // tickers eligible for the next screen and keeps the screened count honest.
+      const payload={...strategy,
+        horizon_days:Number(strategy.horizon_days)||42,
+        max_loss_pct:Number(strategy.max_loss_pct)||5,
+        target_return_pct:Number(strategy.target_return_pct)||5,
+        universe:activeUniverse};
+      if(!saved || JSON.stringify(activeUniverse)!==JSON.stringify(strategy.universe||[])){
+        setMessage("Saving the updated universe before screening…");
+        const saveResponse=await fetch(`${API}/api/strategies`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+        const savedData=await saveResponse.json();
+        if(!saveResponse.ok)throw new Error(savedData.detail||"Could not save the updated universe.");
+        setStrategy(savedData.strategy||payload);
+        setTickerText((savedData.strategy?.universe||activeUniverse).join(", "));
+        setSaved(true);
+      }
+      // Refresh the complete configured universe first, not just displayed picks.
       const priceResult=await requestPriceRefresh(activeUniverse,msg=>setMessage(`Refreshing universe prices: ${msg}`));
       const response=await fetch(`${API}/api/screen`,{
         method:"POST",headers:{"Content-Type":"application/json"},
@@ -287,7 +339,7 @@ function App() {
             </>}
           </div>
         </section>}
-        {tab==="Watchlist"&&<><section className="panel settings"><div className="sectionTitle"><div><div className="eyebrow">FREE STOCK DISCOVERY</div><h2>Auto-build your universe</h2><p>Discover U.S.-listed companies or search directly by ticker and company name. Free public sources only.</p></div><button className="primaryButton" onClick={discoverUniverse} disabled={universeBusy}><RefreshCw size={15}/>{universeBusy?"Discovering…":"Discover candidates"}</button></div><div className="discoverySearch"><input value={universeSearch} onChange={e=>setUniverseSearch(e.target.value)} onKeyDown={e=>{if(e.key==="Enter")discoverUniverse();}} placeholder="Search ticker or company name (e.g. NVDA or NVIDIA)"/><button className="secondaryButton" onClick={discoverUniverse} disabled={universeBusy}>{universeBusy?"Searching…":"Search"}</button>{universeSearch.trim()&&<button className="secondaryButton small" onClick={()=>{setUniverseSearch("");setUniverseCandidates([]);setUniverseInfo(null);}}>Clear</button>}</div><div className="universeCriteria"><span>U.S. listed</span><span>Price ≥ $5</span><span>Market cap ≥ $300M</span><span>Daily volume ≥ 250K</span></div><p className="muted">Discovery is an initial liquidity and size screen. It does not make buy recommendations. Atlas will still apply momentum, relative-strength, volatility and risk filters after you add candidates.</p>{universeInfo&&<div className="universeMeta">{universeInfo.total_qualified} candidates found · {universeCandidates.length} new to your universe · Source: {universeInfo.source} · {new Date(universeInfo.as_of).toLocaleString()}</div>}{universeCandidates.length>0&&<><div className="universeActions"><b>{universeSelected.length} selected</b><button className="secondaryButton small" onClick={()=>setUniverseSelected(universeCandidates.map(c=>c.ticker))}>Select all</button><button className="secondaryButton small" onClick={()=>setUniverseSelected([])}>Clear</button><button className="primaryButton" onClick={addDiscoveredToUniverse}>Add selected to universe</button></div><div className="discoveryList">{universeCandidates.map(c=><label className="discoveryRow" key={c.ticker}><input type="checkbox" checked={universeSelected.includes(c.ticker)} onChange={e=>setUniverseSelected(old=>e.target.checked?[...old,c.ticker]:old.filter(t=>t!==c.ticker))}/><span className="discoveryCompany"><b>{c.ticker} · {c.name}</b><small>{c.sector} · {c.exchange}</small></span><span><b>{c.price==null?"—":money(c.price)}</b><small>Price</small></span><span><b>{c.market_cap==null?"—":money(c.market_cap)}</b><small>Market cap</small></span><span><b>{c.volume==null?"—":Number(c.volume).toLocaleString()}</b><small>Volume</small></span></label>)}</div><p className="muted">{universeInfo?.source_note||"Showing up to 200 new candidates."} Newly added symbols are draft changes until you save the strategy.</p></>}</section>        {tab==="Watchlist"&&<section className="panel universeScoresPanel">
+        {tab==="Watchlist"&&<><section className="panel settings"><div className="sectionTitle"><div><div className="eyebrow">FREE STOCK DISCOVERY</div><h2>Auto-build your universe</h2><p>Discover U.S.-listed companies or search directly by ticker and company name. Free public sources only.</p></div><button className="primaryButton" onClick={discoverUniverse} disabled={universeBusy}><RefreshCw size={15}/>{universeBusy?"Discovering…":"Discover candidates"}</button></div><div className="discoverySearch"><input value={universeSearch} onChange={e=>setUniverseSearch(e.target.value)} onKeyDown={e=>{if(e.key==="Enter")discoverUniverse();}} placeholder="Search ticker or company name (e.g. NVDA or NVIDIA)"/><button className="secondaryButton" onClick={discoverUniverse} disabled={universeBusy}>{universeBusy?"Searching…":"Search"}</button>{universeSearch.trim()&&<button className="secondaryButton small" onClick={()=>{setUniverseSearch("");setUniverseCandidates([]);setUniverseInfo(null);}}>Clear</button>}</div><div className="universeCriteria"><span>U.S. listed</span><span>Price ≥ $5</span><span>Market cap ≥ $300M</span><span>Daily volume ≥ 250K</span></div><p className="muted">Discovery is an initial liquidity and size screen. It does not make buy recommendations. Atlas will still apply momentum, relative-strength, volatility and risk filters after you add candidates.</p>{universeInfo&&<div className="universeMeta">{universeInfo.total_qualified} candidates found · {universeCandidates.length} new to your universe · Source: {universeInfo.source} · {new Date(universeInfo.as_of).toLocaleString()}</div>}{universeCandidates.length>0&&<><div className="universeActions"><b>{universeSelected.length} selected</b><button className="secondaryButton small" onClick={()=>setUniverseSelected(universeCandidates.map(c=>c.ticker))}>Select all</button><button className="secondaryButton small" onClick={()=>setUniverseSelected([])}>Clear</button><button className="primaryButton" onClick={addDiscoveredToUniverse} disabled={universeAddBusy||universeSelected.length===0}>{universeAddBusy?<><RefreshCw size={15} className="spin"/>Adding…</>:<>Add {universeSelected.length?`${universeSelected.length} selected`:"selected"} to universe</>}</button></div><div className="discoveryList">{universeCandidates.map(c=><label className="discoveryRow" key={c.ticker}><input type="checkbox" checked={universeSelected.includes(c.ticker)} onChange={e=>setUniverseSelected(old=>e.target.checked?[...old,c.ticker]:old.filter(t=>t!==c.ticker))}/><span className="discoveryCompany"><b>{c.ticker} · {c.name}</b><small>{c.sector} · {c.exchange}</small></span><span><b>{c.price==null?"—":money(c.price)}</b><small>Price</small></span><span><b>{c.market_cap==null?"—":money(c.market_cap)}</b><small>Market cap</small></span><span><b>{c.volume==null?"—":Number(c.volume).toLocaleString()}</b><small>Volume</small></span></label>)}</div><p className="muted">{universeInfo?.source_note||"Showing up to 200 new candidates."} Newly added symbols are draft changes until you save the strategy.</p></>}</section>        {tab==="Watchlist"&&<section className="panel universeScoresPanel">
           <div className="sectionTitle universeScoreHeading"><div><div className="eyebrow">FULL UNIVERSE</div><h2>Universe scores & price potential</h2><p>All configured stocks, including those filtered out of recommendations.</p></div><button className="secondaryButton" onClick={()=>loadUniverseScores(true)} disabled={universeScoresBusy}><RefreshCw size={15} className={universeScoresBusy?"spin":""}/>{universeScoresBusy?"Refreshing…":"Refresh universe"}</button></div>
           <div className="universeScoreControls">
             <label>Filter<select value={universeFilter} onChange={e=>setUniverseFilter(e.target.value)}><option>All</option><option>Qualified</option><option>Filtered</option><option>Missing data</option></select></label>
