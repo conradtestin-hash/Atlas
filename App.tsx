@@ -154,14 +154,23 @@ function App() {
   const load = async () => {
     setLoading(true); setError("");
     try {
-      // Scheduled market-data refreshes are backend-controlled (9:35 AM and 4:05 PM ET).
-      // Opening the app only loads saved state; it does not trigger a price download.
+      // Idempotent daily queue: tab navigation never calls this; initial load does.
+      await fetch(`${API}/api/market-data/daily-refresh`,{method:"POST"});
       const r = await fetch(`${API}/api/dashboard`);
       if (!r.ok) throw new Error(await r.text());
       const d = await r.json(); setStrategy(d.strategy); setTickerText(d.strategy.universe.join(", ")); setDashboard(d);
-      // Do not screen or fetch prices on page load. Users can still manually refresh
-      // Recommendations or My Strategy; scheduled price jobs run twice per session day.
-      setMessage("Loaded saved Atlas data. Prices refresh automatically after the open and after the close; use Refresh Prices any time.");
+      // Automatically discover current recommendations on page load. No manual screen action required.
+      let activeStrategy=d.strategy;
+      if (!(sessionStorage.getItem("atlas_auto_optimized") === "1")) {
+        try {
+          const opt=await fetch(`${API}/api/strategy/optimize`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy:d.strategy})});
+          if(opt.ok){const result=await opt.json();if(result.weights && result.holdout_improved && (result.holdout_periods||0)>=2){activeStrategy={...d.strategy,weights:result.weights};setStrategy(activeStrategy);setOptimization(result);await fetch(`${API}/api/strategies`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(activeStrategy)});}}
+          if(opt?.ok) sessionStorage.setItem("atlas_auto_optimized","1");
+        } catch {}
+      }
+      const sr=await fetch(`${API}/api/screen`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy:activeStrategy,force_refresh:true})});
+      if(sr.ok){const fresh=await sr.json();setDashboard(fresh);setMessage(`Recommendations updated · ${fresh.summary.qualified} qualified stocks · optimization applied automatically where historical data permits.`);}
+      else setMessage("Showing the latest saved results. Market data may be updating or temporarily unavailable.");
       await refreshSelected(); await refreshCash(); await refreshMarketDataStatus();
     } catch(e:any) { setError(e.message || "Unable to load Atlas."); }
     finally { setLoading(false); }

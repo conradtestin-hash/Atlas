@@ -9,7 +9,6 @@ import uuid
 import urllib.request
 import urllib.parse
 from datetime import datetime, timezone, timedelta
-from zoneinfo import ZoneInfo
 from typing import Any
 
 import yfinance as yf
@@ -1271,8 +1270,9 @@ def health():
             "market_data_cache":"persistent_database_cache",
             "provider_cooldown_until":None}
 
-def _queue_scheduled_market_data_refresh(slot: str, refresh_date: str):
-    """Queue the configured universe and saved positions once per ET session slot."""
+@app.post("/api/market-data/daily-refresh")
+def daily_market_data_refresh():
+    """Queue the full strategy universe at most once per UTC calendar day."""
     _, strategy = current_strategy()
     tickers = list(dict.fromkeys(
         [str(t).strip().upper() for t in strategy.get("universe", []) if str(t).strip()]
@@ -1280,49 +1280,50 @@ def _queue_scheduled_market_data_refresh(slot: str, refresh_date: str):
     with engine.connect() as conn:
         selected = conn.execute(text("SELECT ticker FROM strategy_selected_stocks ORDER BY ticker")).all()
     tickers = list(dict.fromkeys(tickers + [str(row[0]).upper() for row in selected]))
-    refresh_key = f"market_data_{slot}"
+    today = datetime.now(timezone.utc).date().isoformat()
     with engine.connect() as conn:
         prior = conn.execute(text(
-            "SELECT refresh_date FROM atlas_daily_refresh WHERE refresh_key=:key"
-        ), {"key": refresh_key}).first()
-    if prior and prior[0] == refresh_date:
-        return False
+            "SELECT refresh_date,queued_count FROM atlas_daily_refresh WHERE refresh_key='market_data'"
+        )).first()
+        if prior and prior[0] == today:
+            pending = conn.execute(text(
+                "SELECT COUNT(*) FROM market_data_sync_queue WHERE status IN ('pending','in_progress')"
+            )).scalar() or 0
+            return {"already_queued_today": True, "refresh_date": today,
+                    "queued_count": int(prior[1]), "pending": int(pending)}
+    # Queue outside the daily-marker transaction to avoid nested DB transactions.
     _queue_market_data(tickers, "1y", 80)
     with engine.begin() as conn:
         conn.execute(text("""INSERT INTO atlas_daily_refresh(refresh_key,refresh_date,queued_count,completed_at)
-            VALUES (:key,:d,:n,NULL)
+            VALUES ('market_data',:d,:n,NULL)
             ON CONFLICT (refresh_key) DO UPDATE SET refresh_date=excluded.refresh_date,
                 queued_count=excluded.queued_count, completed_at=NULL"""),
-            {"key": refresh_key, "d": refresh_date, "n": len(tickers)})
+            {"d": today, "n": len(tickers)})
     _start_market_data_worker()
-    logging.info("Atlas scheduled %s market refresh queued for %s tickers (%s ET)", slot, len(tickers), refresh_date)
-    return True
+    return {"already_queued_today": False, "refresh_date": today,
+            "queued_count": len(tickers), "pending": len(tickers)}
 
 
 def _daily_market_data_scheduler():
-    """Refresh only at 9:35 AM ET and 4:05 PM ET on weekdays."""
-    eastern = ZoneInfo("America/New_York")
+    # Runs while the Railway service is alive. The database date marker makes
+    # this safe to coexist with the browser's initial-load request.
     while True:
         try:
-            now = datetime.now(eastern)
-            if now.weekday() < 5:
-                if (now.hour, now.minute) >= (9, 35):
-                    _queue_scheduled_market_data_refresh("open", now.date().isoformat())
-                if (now.hour, now.minute) >= (16, 5):
-                    _queue_scheduled_market_data_refresh("close", now.date().isoformat())
+            daily_market_data_refresh()
         except Exception:
-            logging.exception("Atlas scheduled market-data refresh could not be queued")
-        time.sleep(30)
+            logging.exception("Atlas daily market-data refresh could not be queued")
+        time.sleep(3600)
 
 
 @app.on_event("startup")
 def start_daily_market_data_scheduler():
     thread = threading.Thread(
         target=_daily_market_data_scheduler,
-        name="atlas-twice-daily-market-data-scheduler",
+        name="atlas-daily-market-data-scheduler",
         daemon=True
     )
     thread.start()
+
 
 
 
