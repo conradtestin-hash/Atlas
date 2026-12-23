@@ -983,3 +983,45 @@ body {
   .universeScoreRow>.universeStatus{grid-column:1/-1!important;grid-row:auto!important;display:flex!important;align-items:flex-start!important;text-align:left!important;padding:5px 1px!important}
   .universeScoreRow>.universeAddButton{grid-column:1/-1!important;grid-row:auto!important;align-self:stretch!important;width:100%!important;min-width:0!important;min-height:44px}
 }
+
+/* Final requested hierarchy: rank centered beside the complete ticker/company block */
+.candidateWrap .candidate{
+  grid-template-columns:36px minmax(0,1fr) 76px!important;
+  align-items:center!important;
+}
+.candidateWrap .rank{
+  grid-column:1!important;
+  grid-row:1!important;
+  align-self:center!important;
+  justify-self:center!important;
+  margin:0!important;
+}
+.candidateWrap .candidateName{
+  grid-column:2!important;
+  grid-row:1!important;
+  display:flex!important;
+  flex-direction:column!important;
+  align-items:flex-start!important;
+  justify-content:center!important;
+  align-self:center!important;
+  justify-self:start!important;
+  gap:5px!important;
+  min-width:0!important;
+  padding:0!important;
+  text-align:left!important;
+}
+.candidateWrap .candidateName>b{
+  display:block!important;
+  margin:0!important;
+  line-height:1.15!important;
+  white-space:nowrap!important;
+}
+.candidateWrap .candidateName>small{
+  display:block!important;
+  margin:0!important;
+  line-height:1.35!important;
+}
+@media(max-width:560px){
+  .candidateWrap .candidate{grid-template-columns:36px minmax(0,1fr) 76px!important;gap:10px!important}
+  .candidateWrap .rank{width:32px;height:32px}
+}
