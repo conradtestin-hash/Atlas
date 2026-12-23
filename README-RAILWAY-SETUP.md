@@ -57,10 +57,10 @@ The Watchlist tab includes **Auto-build your universe**, which calls `GET /api/u
 
 ## Daily market-data refresh and strategy purchase history
 
-- Atlas queues the configured strategy universe plus all tickers in My Strategy for one daily Yahoo Finance historical-data refresh.
-- The daily refresh is started by the backend scheduler while the Railway service is running. The browser's initial-load request is idempotent and will not queue a second daily run.
-- Yahoo Finance requests remain serialized: one ticker per request with 15 seconds between requests. Data is stored in the database cache.
-- Recommendations are recalculated on page initial load and on an explicit manual refresh. Moving between workspace tabs does not trigger a screen or market-data refresh.
+- Atlas queues the configured strategy universe plus all tickers in My Strategy for two scheduled Yahoo Finance refreshes on weekdays: **9:35 AM Eastern** (shortly after the U.S. market opens) and **4:05 PM Eastern** (shortly after the regular session closes).
+- The backend scheduler runs while the Railway service is alive. Each session slot is recorded independently in the database, so restarts and multiple workers do not intentionally queue duplicate runs for the same date and slot. U.S. market holidays are not calendar-filtered; a weekday holiday may therefore produce a refresh attempt.
+- Opening Atlas or switching tabs does not trigger an automatic price download or a new screen. Use the existing **Refresh Prices** buttons for an on-demand refresh at any time.
+- Yahoo Finance requests remain serialized: one ticker per request with 15 seconds between requests. Data is stored in the database cache. Scheduled jobs refresh prices/history; they do not automatically rerank or replace saved recommendations.
 - My Strategy positions and purchase records are fetched on page initial load and remain in client state while moving between tabs.
 - Each stock exposes its purchase records with date, whole shares, purchase price, and total. The row-level Sell action opens a sale form; Remove reverses that purchase and restores cash when the transaction history permits. A purchase with dependent later sales cannot be removed, to preserve ledger integrity.
 
