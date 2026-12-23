@@ -935,3 +935,36 @@ body {
  .universeScoreRow{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;padding:13px}
  .universeMetric{padding:9px}
 }
+
+
+/* Final mobile refinements: recommendation rank, quote label, status and universe cards */
+.candidateWrap .candidate{grid-template-columns:36px minmax(0,1fr) 76px;align-items:start}
+.candidateWrap .rank{grid-column:1;grid-row:1;display:flex;align-items:center;justify-content:center;align-self:start;margin-top:2px}
+.candidateWrap .candidateName{grid-column:2;grid-row:1;align-self:center;min-width:0}
+.candidateWrap .scoreBox{grid-column:3;grid-row:1;align-self:start}
+.candidateWrap .candidateName b{display:block;white-space:nowrap;line-height:1.2}
+.candidateWrap .candidateName small{display:block;overflow-wrap:anywhere}
+.candidateWrap .pricePill>small{white-space:normal;overflow-wrap:anywhere}
+.candidateWrap .pricePill>small:empty{display:none}
+.refreshStatus{display:flex;align-items:center;gap:9px;margin:0 0 18px;padding:11px 14px;border:1px solid #263b49;border-radius:11px;background:#101c27;color:#91a3b3;font-size:12px;line-height:1.35}
+.refreshStatus i{width:7px;height:7px;flex:0 0 7px;border-radius:50%;background:#36c99b}
+.strategySubnav{display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr));width:100%;gap:10px;align-items:stretch}
+.strategySubnav>button{width:100%;min-width:0;display:flex;align-items:center;justify-content:center;box-sizing:border-box}
+.universeScoreList{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
+.universeScoreRow{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:stretch;gap:9px;padding:13px;min-width:0;overflow:hidden}
+.universeTicker{grid-column:1/-1;display:flex;flex-direction:column;gap:3px;min-width:0;padding:0 0 10px}
+.universeTicker b{font-size:18px;line-height:1.2}
+.universeTicker small{font-size:12px;line-height:1.35;overflow-wrap:anywhere}
+.universeMetric{display:flex;flex-direction:column;justify-content:space-between;gap:7px;min-width:0;min-height:65px;padding:10px;box-sizing:border-box}
+.universeMetric small{font-size:9px;line-height:1.2;letter-spacing:.45px}
+.universeMetric b,.universeMetric .scoreValue{font-size:17px;line-height:1.2;overflow-wrap:anywhere}
+.universeMetric .scoreTooltipWrap{align-self:flex-start}
+.universeStatus{grid-column:1/-1;display:flex;flex-direction:column;align-items:flex-start;gap:6px;min-width:0;padding:4px 1px}
+.universeStatus small{font-size:11px;line-height:1.4;overflow-wrap:anywhere}
+.universeAddButton{grid-column:1/-1;width:100%;min-height:43px}
+@media(min-width:760px){
+ .universeScoreRow{grid-template-columns:repeat(4,minmax(0,1fr))}
+ .universeTicker{grid-column:1/-1}
+ .universeStatus{grid-column:1/4}
+ .universeAddButton{grid-column:4;align-self:center}
+}
