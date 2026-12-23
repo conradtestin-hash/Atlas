@@ -8,6 +8,49 @@
   </head>
   <body>
     <div id="root"></div>
+    <div id="atlas-diagnostic" style="display:none;position:fixed;inset:0;z-index:99999;background:#090e15;color:#e8eef5;padding:28px;font:14px/1.6 system-ui,sans-serif;overflow:auto">
+      <div style="max-width:760px;margin:8vh auto">
+        <div style="color:#57cba5;font-weight:700;letter-spacing:2px">ATLAS DIAGNOSTICS</div>
+        <h1 style="font-size:24px">The Atlas interface did not start</h1>
+        <p style="color:#aab8c5">The server responded, but the frontend did not mount. Copy the diagnostic details below and send them to ChatGPT.</p>
+        <pre id="atlas-diagnostic-detail" style="white-space:pre-wrap;overflow-wrap:anywhere;background:#111d28;border:1px solid #334454;border-radius:8px;padding:16px;color:#ffd2a6">Waiting for frontend startup details…</pre>
+        <button onclick="location.reload()" style="background:#37b98f;color:#061711;border:0;border-radius:7px;padding:10px 16px;font-weight:700">Reload Atlas</button>
+      </div>
+    </div>
+    <script>
+      (function () {
+        var panel = document.getElementById('atlas-diagnostic');
+        var detail = document.getElementById('atlas-diagnostic-detail');
+        var messages = [];
+        function report(message) {
+          messages.push(String(message));
+          detail.textContent = messages.slice(-8).join('\\n\\n');
+          panel.style.display = 'block';
+        }
+        window.addEventListener('error', function (event) {
+          var target = event.target;
+          if (target && target !== window) {
+            report('Asset load error: ' + (target.src || target.href || target.tagName));
+          } else {
+            report('JavaScript error: ' + (event.message || 'Unknown error') +
+              (event.filename ? '\\nFile: ' + event.filename : '') +
+              (event.lineno ? '\\nLine: ' + event.lineno : ''));
+          }
+        }, true);
+        window.addEventListener('unhandledrejection', function (event) {
+          var reason = event.reason;
+          report('Unhandled promise rejection: ' + (reason && reason.stack ? reason.stack : String(reason)));
+        });
+        window.setTimeout(function () {
+          var root = document.getElementById('root');
+          if (!root || !root.firstElementChild) {
+            report('Frontend startup timeout: no React interface appeared within 8 seconds. ' +
+              'URL: ' + location.href + '\\nBrowser: ' + navigator.userAgent);
+          }
+        }, 8000);
+        window.__atlasReportStartup = report;
+      })();
+    </script>
     <script type="module" src="/main.tsx"></script>
   </body>
 </html>
