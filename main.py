@@ -9,6 +9,7 @@ import uuid
 import urllib.request
 import urllib.parse
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 from typing import Any
 
 import yfinance as yf
@@ -1320,6 +1321,64 @@ def start_daily_market_data_scheduler():
     thread = threading.Thread(
         target=_daily_market_data_scheduler,
         name="atlas-daily-market-data-scheduler",
+        daemon=True
+    )
+    thread.start()
+
+
+
+def _daily_recommendation_refresh():
+    """Run the full saved-universe recommendation screen at 9:45 AM Eastern on weekdays."""
+    eastern = ZoneInfo("America/New_York")
+    while True:
+        try:
+            now = datetime.now(eastern)
+            if now.weekday() < 5 and (now.hour > 9 or (now.hour == 9 and now.minute >= 45)):
+                run_date = now.date().isoformat()
+                claimed = False
+                # Claim today's run in the shared database so multiple service
+                # workers/instances do not launch duplicate screens.
+                with engine.begin() as conn:
+                    row = conn.execute(text(
+                        "SELECT refresh_date FROM atlas_daily_refresh WHERE refresh_key='recommendations'"
+                    )).first()
+                    if not row:
+                        conn.execute(text(
+                            "INSERT INTO atlas_daily_refresh(refresh_key,refresh_date,queued_count,completed_at) "
+                            "VALUES ('recommendations',:d,0,NULL)"
+                        ), {"d": run_date})
+                        claimed = True
+                    elif str(row[0]) != run_date:
+                        conn.execute(text(
+                            "UPDATE atlas_daily_refresh SET refresh_date=:d,queued_count=0,completed_at=NULL "
+                            "WHERE refresh_key='recommendations' AND refresh_date<>:d"
+                        ), {"d": run_date})
+                        claimed = True
+                if claimed:
+                    try:
+                        _, strategy = current_strategy()
+                        # Do not run an empty or unconfigured universe.
+                        symbols = [str(t).strip().upper() for t in strategy.get("universe", []) if str(t).strip()]
+                        if symbols:
+                            screen({"strategy": strategy, "force_refresh": True})
+                        with engine.begin() as conn:
+                            conn.execute(text(
+                                "UPDATE atlas_daily_refresh SET queued_count=:n,completed_at=:c "
+                                "WHERE refresh_key='recommendations' AND refresh_date=:d"
+                            ), {"n": len(symbols), "c": datetime.now(timezone.utc).isoformat(), "d": run_date})
+                    except Exception:
+                        logging.exception("Atlas scheduled recommendation refresh failed")
+            time.sleep(30)
+        except Exception:
+            logging.exception("Atlas recommendation scheduler loop failed")
+            time.sleep(60)
+
+
+@app.on_event("startup")
+def start_daily_recommendation_scheduler():
+    thread = threading.Thread(
+        target=_daily_recommendation_refresh,
+        name="atlas-daily-recommendation-scheduler",
         daemon=True
     )
     thread.start()
