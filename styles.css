@@ -1057,3 +1057,77 @@ body {
   padding-top: 7px;
   padding-bottom: 7px;
 }
+
+
+/* My Strategy layout refinement: paired metrics and compact action rows */
+.strategyPositionHead{align-items:stretch}
+.strategyHeadMetrics{align-items:stretch;gap:10px}
+.strategyScorePill,.strategyCurrent{
+  box-sizing:border-box;
+  min-width:0;
+  min-height:72px;
+  width:clamp(118px, 42%, 190px);
+  padding:12px 14px;
+  border-radius:13px;
+  display:flex;
+  flex-direction:column;
+  justify-content:center;
+}
+.strategyScorePill{text-align:left}
+.strategyScorePill .scoreTooltipTrigger{align-self:flex-start}
+.strategyCurrent{text-align:left}
+.strategyPositionPlanRow{
+  display:grid;
+  grid-template-columns:minmax(0,1fr) minmax(0,1fr);
+  align-items:stretch;
+  gap:10px;
+}
+.strategyPositionPlanRow .strategyActionRow,
+.strategyPositionPlanRow .savedSharePlan{
+  box-sizing:border-box;
+  min-width:0;
+  min-height:100%;
+  margin:0;
+  padding:12px;
+  border:1px solid var(--border,#273244);
+  border-radius:11px;
+  background:rgba(148,163,184,.045);
+}
+.strategyPositionPlanRow .strategyActionRow{
+  display:flex;
+  flex-direction:column;
+  align-items:flex-start;
+  justify-content:center;
+  gap:8px;
+}
+.strategyPositionPlanRow .strategyActionRow>small{line-height:1.4}
+.strategyPositionPlanRow .savedSharePlan{
+  display:flex;
+  flex-direction:column;
+  align-items:flex-start;
+  justify-content:center;
+  gap:5px;
+}
+.strategyAdviceRow{
+  grid-template-columns:minmax(0,1fr) auto auto;
+  gap:10px;
+  align-items:center;
+}
+.strategyAdviceIdentity{grid-column:1;grid-row:1}
+.strategyAdviceAction{display:contents}
+.strategyAdviceAction>.strategyActionPill{grid-column:2;grid-row:1;white-space:nowrap}
+.strategyAdviceAction>small{grid-column:1/-1;grid-row:2}
+.strategyAdviceQuantity{grid-column:3;grid-row:1;align-items:flex-end;text-align:right}
+@media(max-width:640px){
+  .strategyPositionHead{align-items:flex-start}
+  .strategyHeadMetrics{flex:1;min-width:0;gap:8px}
+  .strategyScorePill,.strategyCurrent{width:auto;flex:1;min-height:72px;padding:10px}
+  .strategyPositionPlanRow{grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px}
+  .strategyPositionPlanRow .strategyActionRow,.strategyPositionPlanRow .savedSharePlan{padding:10px}
+  .strategyPositionPlanRow .strategyActionPill{padding:7px 10px}
+  .strategyAdviceRow{grid-template-columns:minmax(0,1fr) auto;gap:7px}
+  .strategyAdviceIdentity{grid-column:1;grid-row:1}
+  .strategyAdviceAction>.strategyActionPill{grid-column:2;grid-row:1;justify-self:end}
+  .strategyAdviceAction>small{grid-column:1/-1;grid-row:2}
+  .strategyAdviceQuantity{grid-column:1/-1;grid-row:3;align-items:flex-start;text-align:left}
+}
