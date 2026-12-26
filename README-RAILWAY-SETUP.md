@@ -136,3 +136,7 @@ Important interpretation notes:
 - A forward horizon is counted only when the corresponding subsequent cached trading-session closes are available.
 - Current performance analytics are raw close-to-close returns, not benchmark-relative or cost-adjusted returns.
 - Holdout validation reduces, but does not eliminate, overfitting. Small samples and market-regime changes can make results unstable.
+
+### PostgreSQL startup migration fix
+
+This build runs each optional `strategy_position_trades` column migration inside a database savepoint and checks existing columns first. On PostgreSQL, a duplicate-column error otherwise aborts the whole transaction even when the exception is caught, causing later startup queries (including the strategy cash-state query) to fail with `InFailedSqlTransaction`. This fix rolls back only the failed optional migration and allows initialization to continue. Existing trade, position, and cash records are not deleted or reset.

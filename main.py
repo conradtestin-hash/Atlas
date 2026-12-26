@@ -220,11 +220,22 @@ def init_db():
             entry REAL, stop REAL, target REAL, score REAL
         )"""))
         # Add purchase-time recommendation snapshots to existing databases.
+        # Each ALTER runs in its own SAVEPOINT: PostgreSQL marks the current
+        # transaction failed after a duplicate-column error, even if Python
+        # catches the exception. Rolling back the nested transaction keeps the
+        # outer initialization transaction usable for the cash/strategy queries.
+        trade_columns = {column["name"] for column in inspect(conn).get_columns("strategy_position_trades")}
         for column, sql_type in (("entry", "REAL"), ("stop", "REAL"), ("target", "REAL"), ("score", "REAL")):
+            if column in trade_columns:
+                continue
             try:
-                conn.execute(text(f"ALTER TABLE strategy_position_trades ADD COLUMN {column} {sql_type}"))
-            except Exception:
-                pass
+                with conn.begin_nested():
+                    conn.execute(text(f"ALTER TABLE strategy_position_trades ADD COLUMN {column} {sql_type}"))
+                trade_columns.add(column)
+            except SQLAlchemyError as exc:
+                # A concurrent app replica may have added the column after the
+                # inspection. The savepoint rollback prevents transaction poison.
+                logging.info("Optional strategy_position_trades.%s migration skipped: %s", column, exc)
         cash_count = conn.execute(text("SELECT COUNT(*) FROM strategy_cash_state WHERE id=1")).scalar() or 0
         if not cash_count:
             now = datetime.now(timezone.utc).isoformat()
