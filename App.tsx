@@ -442,16 +442,20 @@ function MyStrategy({stocks,latestRecommendations,onUpdateRecommendation,onRemov
         const c=x.recommendation||{}, current=Number(x.current_price||0), entry=Number(c.entry||0), stop=Number(c.stop||0), target=Number(c.target||0);
         const owned=Math.max(0,Math.floor(Number(x.shares_owned||0)));
         const recommended=Math.max(0,Math.floor(Number(c.recommended_shares??c.shares??0)));
-        let label="HOLD", tone="neutral", quantity=0, detail="Price is between the saved entry and target levels.";
+        const shortfall=Math.max(0,recommended-owned), excess=Math.max(0,owned-recommended);
+        let label="HOLD", tone="neutral", quantity=0, direction="", detail="Your recorded position is aligned with the saved portfolio size.";
         if(!(current>0&&entry>0&&stop>0&&target>0)){label="WAIT";detail="Refresh prices or update saved recommendation levels before acting.";}
-        else if(current<=stop){label="SELL / EXIT";tone="danger";quantity=owned;detail=owned>0?"Price is at or below the saved stop. Review selling the shares you own.":"Stop level reached, but no shares are recorded.";}
-        else if(current>=target){label="SELL / TAKE PROFIT";tone="success";quantity=owned;detail=owned>0?"Price has reached the saved target. Review taking profit on your recorded position.":"Target reached, but no shares are recorded.";}
-        else if(current<=entry){const add=Math.max(0,recommended-owned);if(add>0){label="BUY";tone="buy";quantity=add;detail=`Below the saved entry. Add up to ${add} share(s) to reach the saved recommended position size.`;}else{label="HOLD";detail=owned>0?"You already hold at least the saved recommended share count.":"Saved sizing currently recommends no whole shares.";} }
-        else if(current>=target*0.97){label="HOLD · NEAR TARGET";tone="watch";detail="Within 3% of the saved target; monitor before adding.";}
+        else if(current<=stop){label="SELL / EXIT";tone="danger";quantity=owned;direction="SELL";detail=owned>0?"Stop level reached. Review exiting the shares currently held.":"Stop level reached, but no shares are recorded.";}
+        else if(current>=target){label="SELL / TAKE PROFIT";tone="success";quantity=owned;direction="SELL";detail=owned>0?"Target reached. Review taking profit on the shares currently held.":"Target reached, but no shares are recorded.";}
+        else if(excess>0){label="SELL / TRIM";tone="success";quantity=excess;direction="SELL";detail=`Your recorded position is ${excess} share(s) above the saved portfolio target. Review trimming only the excess.`;}
+        else if(current<=entry&&shortfall>0){label="BUY";tone="buy";quantity=shortfall;direction="BUY";detail=`Below the saved entry. Add ${shortfall} share(s) to move toward the saved portfolio target.`;}
+        else if(current>=target*0.97){label="HOLD · NEAR TARGET";tone="watch";detail="Within 3% of the saved target; avoid adding while price is near target.";}
+        else if(shortfall>0){label="HOLD";detail=`Portfolio is ${shortfall} share(s) below target, but price is above the saved entry. Wait for a better entry.`;}
+        const actionValue=quantity*current;
         return <div className="strategyAdviceRow" key={x.ticker}>
-          <div className="strategyAdviceIdentity"><b>{x.ticker}</b><small>{owned} owned · {recommended} recommended</small></div>
+          <div className="strategyAdviceIdentity"><b>{x.ticker}</b><small>{owned} owned · {recommended} target</small></div>
           <div className="strategyAdviceAction"><span className={`strategyActionPill ${tone}`}>{label}</span><small>{detail}</small></div>
-          {quantity>0?<div className="strategyAdviceQuantity"><b>{quantity} shares</b><small>{label.startsWith("BUY")?"Suggested add":"Shares to review for sale"}</small></div>:null}
+          {quantity>0?<div className="strategyAdviceQuantity"><b>{direction} {quantity} shares</b><small>{money(actionValue)} incremental value</small></div>:null}
         </div>;
       })}
       {!stocks.length&&<p className="livePerformanceEmpty">Add a recommended stock to see its suggested share count and current action.</p>}
