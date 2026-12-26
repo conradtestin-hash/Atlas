@@ -1220,3 +1220,52 @@ body {
   }
   .myStrategy .purchaseLotActions button { flex: 0 0 auto; }
 }
+
+
+/* Compact lot-card hierarchy: stock-level price and return carry the headline. */
+.myStrategy .positionPerformance {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0;
+  padding: 0;
+  background: #0b151e;
+  border: 1px solid #263846;
+  border-radius: 9px;
+  overflow: hidden;
+}
+.myStrategy .positionPerformance > div { padding: 10px 13px; gap: 4px; }
+.myStrategy .positionPerformance > div + div { border-left: 1px solid #263846; }
+.myStrategy .positionPerformance > div > b { font-size: 15px; }
+.myStrategy .purchaseLotInfo { gap: 6px; }
+.myStrategy .purchaseLotInfo > small { font-size: 10px; line-height: 1.35; }
+.myStrategy .purchaseLotInfo .levelLegend {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 12px;
+  padding: 5px 0 0;
+  border: 0;
+  background: transparent;
+}
+.myStrategy .purchaseLotInfo .levelLegend > span {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 0;
+  background: transparent;
+  font-size: 8px;
+}
+.myStrategy .purchaseLotInfo .levelLegend b {
+  display: inline;
+  margin: 0;
+  font-size: 10px;
+}
+.myStrategy .purchaseLotInfo .levelTrack { margin: 0 5px; height: 18px; }
+.myStrategy .purchaseLotInfo .levelBase { top: 8px; }
+.myStrategy .purchaseLotInfo .levelTrack > i:not(.levelBase) { top: 2px; height: 12px; }
+.myStrategy .purchaseLotInfo .levelDot { top: 4px; width: 8px; height: 8px; }
+@media (max-width: 650px) {
+  .myStrategy .positionPerformance { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .myStrategy .positionPerformance > div { padding: 10px; }
+  .myStrategy .purchaseLot { gap: 8px; padding: 11px 12px; }
+  .myStrategy .purchaseLotInfo .levelLegend { gap: 8px 12px; }
+}
