@@ -140,3 +140,10 @@ Important interpretation notes:
 ### PostgreSQL startup migration fix
 
 This build runs each optional `strategy_position_trades` column migration inside a database savepoint and checks existing columns first. On PostgreSQL, a duplicate-column error otherwise aborts the whole transaction even when the exception is caught, causing later startup queries (including the strategy cash-state query) to fail with `InFailedSqlTransaction`. This fix rolls back only the failed optional migration and allows initialization to continue. Existing trade, position, and cash records are not deleted or reset.
+
+
+## GitHub flat-root upload
+This package intentionally contains no directories. Upload every file directly to the repository root.
+The PWA manifest and icon PNG files are root-level files. `vite.config.ts` copies those root-level assets
+into the build output so the deployed app can serve `/manifest.webmanifest`, `/apple-touch-icon.png`,
+`/favicon-32.png`, and `/atlas-icon-512.png` without a `public/` folder.

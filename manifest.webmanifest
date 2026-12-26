@@ -1,0 +1,18 @@
+{
+  "name": "Atlas \u2014 Quantitative Investing",
+  "short_name": "Atlas",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#090e15",
+  "theme_color": "#090e15",
+  "icons": [
+    {
+      "src": "/atlas-icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
