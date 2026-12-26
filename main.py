@@ -219,6 +219,12 @@ def init_db():
             action TEXT NOT NULL DEFAULT 'purchase',
             entry REAL, stop REAL, target REAL, score REAL
         )"""))
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS account_value_snapshots (
+            id INTEGER PRIMARY KEY, captured_at TEXT NOT NULL,
+            cash_value REAL NOT NULL, holdings_value REAL NOT NULL,
+            total_value REAL NOT NULL, contributed_capital REAL NOT NULL,
+            profit_loss REAL NOT NULL
+        )"""))
         # Add purchase-time recommendation snapshots to existing databases.
         # Each ALTER runs in its own SAVEPOINT: PostgreSQL marks the current
         # transaction failed after a duplicate-column error, even if Python
@@ -1809,14 +1815,54 @@ def get_strategy_trades(ticker:str):
         rows=conn.execute(text("SELECT id,shares,price,total_cost,created_at,action FROM strategy_position_trades WHERE ticker=:t ORDER BY id DESC"),{"t":ticker.upper()}).all()
     return {"trades":[{"id":int(r[0]),"shares":float(r[1]),"price":float(r[2]),"total":float(r[3]),"created_at":r[4],"action":r[5]} for r in rows]}
 
+def capture_account_value_snapshot(force:bool=False):
+    # Account value = strategy cash + marked-to-market owned positions.
+    cash_state = None
+    with engine.connect() as conn:
+        cash_state = conn.execute(text("SELECT total_cash FROM strategy_cash_state WHERE id=1")).first()
+        ledger = conn.execute(text("SELECT action,amount,note FROM strategy_cash_transactions ORDER BY id ASC")).all()
+        last = conn.execute(text("SELECT captured_at FROM account_value_snapshots ORDER BY id DESC LIMIT 1")).first()
+    cash_value = float(cash_state[0]) if cash_state else 10000.0
+    now_dt = datetime.now(timezone.utc)
+    if last and not force:
+        try:
+            last_dt = datetime.fromisoformat(str(last[0]).replace("Z", "+00:00"))
+            if last_dt.tzinfo is None: last_dt = last_dt.replace(tzinfo=timezone.utc)
+            if (now_dt-last_dt).total_seconds() < 300:
+                return
+        except Exception: pass
+    contributed = 10000.0
+    for action, amount, note in ledger:
+        note_l = str(note or "").lower()
+        if action == "deposit" and not any(x in note_l for x in ("sale ", "undo purchase")):
+            contributed += float(amount or 0)
+        elif action == "withdrawal" and "purchase " not in note_l:
+            contributed -= float(amount or 0)
+    holdings_value = 0.0
+    try:
+        for stock in get_strategy_stocks().get("stocks", []):
+            price = stock.get("current_price")
+            shares = float(stock.get("shares_owned") or 0)
+            if price is not None and shares > 0: holdings_value += shares * float(price)
+    except Exception as exc:
+        logging.info("Account snapshot holdings valuation skipped: %s", exc)
+    total_value = cash_value + holdings_value
+    captured = now_dt.isoformat()
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO account_value_snapshots(captured_at,cash_value,holdings_value,total_value,contributed_capital,profit_loss) VALUES (:d,:c,:h,:t,:k,:p)"),
+                     {"d":captured,"c":round(cash_value,2),"h":round(holdings_value,2),"t":round(total_value,2),"k":round(contributed,2),"p":round(total_value-contributed,2)})
+
 @app.get("/api/cash")
 def get_strategy_cash():
+    capture_account_value_snapshot()
     with engine.connect() as conn:
         state = conn.execute(text("SELECT total_cash,reserved_cash,updated_at FROM strategy_cash_state WHERE id=1")).first()
         rows = conn.execute(text("SELECT id,action,amount,note,created_at,total_after,reserved_after FROM strategy_cash_transactions ORDER BY id DESC LIMIT 100")).all()
+        history = conn.execute(text("SELECT captured_at,cash_value,holdings_value,total_value,contributed_capital,profit_loss FROM account_value_snapshots ORDER BY captured_at ASC LIMIT 2000")).all()
     total = float(state[0]) if state else 10000.0
     reserved = float(state[1]) if state else 0.0
     return {"total_cash":round(total,2),"reserved_cash":round(reserved,2),"available_cash":round(total-reserved,2),"updated_at":state[2] if state else None,
+            "history":[{"date":r[0],"cash":float(r[1]),"holdings":float(r[2]),"total_value":float(r[3]),"contributed_capital":float(r[4]),"profit_loss":float(r[5])} for r in history],
             "transactions":[{"id":r[0],"action":r[1],"amount":r[2],"note":r[3],"created_at":r[4],"total_after":r[5],"reserved_after":r[6]} for r in rows]}
 
 @app.post("/api/cash/transaction")

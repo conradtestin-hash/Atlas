@@ -1311,3 +1311,13 @@ body {
 .candidateWrap .recommendSignal{display:inline-flex;align-items:center;justify-content:center;min-width:48px;padding:4px 8px;border-radius:999px;font-size:8px;font-weight:800;letter-spacing:.8px;line-height:1;border:1px solid transparent}
 .candidateWrap .recommendSignal.buy{color:#64d8ad;background:#123629;border-color:#28664f}
 .candidateWrap .recommendSignal.hold{color:#c4ced8;background:#1a2733;border-color:#344656}
+
+/* Cash account value history chart */
+.accountChartPanel{margin:18px 0 22px;padding:16px;border:1px solid #263846;border-radius:12px;background:#0e1923;min-width:0}
+.accountChartHead{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.accountChartHead h3{margin:0;color:#e6edf3;font-size:15px}.accountChartHead p{margin:5px 0 0;color:#91a3b2;font-size:10px;line-height:1.45}
+.chartToggle,.chartRange{display:flex;gap:4px;flex-wrap:wrap}.chartToggle button,.chartRange button{border:1px solid #304352;background:#14222d;color:#9aabba;border-radius:7px;padding:7px 10px;font-size:10px;font-weight:750;white-space:nowrap}.chartToggle button.active,.chartRange button.active{background:#17382e;border-color:#34795e;color:#70ddb4}
+.chartRange{margin-top:13px}.chartRange button{padding:5px 9px;font-size:9px}.accountChart{height:230px;width:100%;margin-top:10px}.accountChartEmpty{min-height:150px;display:flex;align-items:center;justify-content:center;text-align:center;padding:20px;color:#91a3b2;font-size:11px;line-height:1.6}.accountChartFoot{margin-top:8px;color:#738797;font-size:9px}
+@media(max-width:600px){.accountChartPanel{padding:12px}.accountChartHead{display:grid}.chartToggle{width:100%}.chartToggle button{flex:1}.accountChart{height:205px}}
+/* Keep the full Recommendations tab label on one line on narrow phones. */
+@media(max-width:600px){.navItem,.navItem.active,.navItem:not(.active){font-size:8px!important;letter-spacing:-.2px;white-space:nowrap;overflow-wrap:normal;gap:4px}.navItem svg{width:17px;height:17px}}
