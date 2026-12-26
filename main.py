@@ -225,6 +225,10 @@ def init_db():
             total_value REAL NOT NULL, contributed_capital REAL NOT NULL,
             profit_loss REAL NOT NULL
         )"""))
+        snapshot_columns = {column["name"] for column in inspect(conn).get_columns("account_value_snapshots")}
+        for column in ("realized_pnl", "unrealized_pnl"):
+            if column not in snapshot_columns:
+                conn.execute(text(f"ALTER TABLE account_value_snapshots ADD COLUMN {column} REAL NOT NULL DEFAULT 0"))
         # Add purchase-time recommendation snapshots to existing databases.
         # Each ALTER runs in its own SAVEPOINT: PostgreSQL marks the current
         # transaction failed after a duplicate-column error, even if Python
@@ -1816,45 +1820,54 @@ def get_strategy_trades(ticker:str):
     return {"trades":[{"id":int(r[0]),"shares":float(r[1]),"price":float(r[2]),"total":float(r[3]),"created_at":r[4],"action":r[5]} for r in rows]}
 
 def capture_account_value_snapshot(force:bool=False):
-    # Account value = strategy cash + marked-to-market owned positions.
-    cash_state = None
+    # Performance is investment P/L only: unrealized mark-to-market plus realized sale P/L.
+    # Cash is part of total account value, never treated as a loss or negative investment.
     with engine.connect() as conn:
         cash_state = conn.execute(text("SELECT total_cash FROM strategy_cash_state WHERE id=1")).first()
-        ledger = conn.execute(text("SELECT action,amount,note FROM strategy_cash_transactions ORDER BY id ASC")).all()
         last = conn.execute(text("SELECT captured_at FROM account_value_snapshots ORDER BY id DESC LIMIT 1")).first()
+        trades = conn.execute(text("SELECT ticker,shares,price,action FROM strategy_position_trades ORDER BY id ASC")).all()
     cash_value = float(cash_state[0]) if cash_state else 10000.0
     now_dt = datetime.now(timezone.utc)
     if last and not force:
         try:
             last_dt = datetime.fromisoformat(str(last[0]).replace("Z", "+00:00"))
             if last_dt.tzinfo is None: last_dt = last_dt.replace(tzinfo=timezone.utc)
-            if (now_dt-last_dt).total_seconds() < 300:
-                return
+            if (now_dt-last_dt).total_seconds() < 300: return
         except Exception: pass
-    contributed = 10000.0
-    for action, amount, note in ledger:
-        note_l = str(note or "").lower()
-        if action == "deposit" and not any(x in note_l for x in ("sale ", "undo purchase")):
-            contributed += float(amount or 0)
-        elif action == "withdrawal" and "purchase " not in note_l:
-            contributed -= float(amount or 0)
+
+    # Realized P/L uses the app's weighted-average cost basis at each sale.
+    holdings = {}
+    realized_pnl = 0.0
+    for ticker, shares, price, action in trades:
+        qty, px = float(shares or 0), float(price or 0)
+        state = holdings.setdefault(ticker, {"shares": 0.0, "cost": 0.0})
+        if action == "sale":
+            avg_cost = state["cost"] / state["shares"] if state["shares"] > 0 else 0.0
+            realized_pnl += (px - avg_cost) * qty
+            state["shares"] = max(0.0, state["shares"] - qty)
+            state["cost"] = state["shares"] * avg_cost
+        else:
+            state["shares"] += qty
+            state["cost"] += qty * px
+
     holdings_value = 0.0
+    unrealized_pnl = 0.0
     try:
         for stock in get_strategy_stocks().get("stocks", []):
             price = stock.get("current_price")
             shares = float(stock.get("shares_owned") or 0)
-            if price is not None and shares > 0: holdings_value += shares * float(price)
+            if price is not None and shares > 0:
+                holdings_value += shares * float(price)
+            unrealized_pnl += float(stock.get("unrealized_pnl") or 0)
     except Exception as exc:
         logging.info("Account snapshot holdings valuation skipped: %s", exc)
     total_value = cash_value + holdings_value
+    total_pnl = unrealized_pnl + realized_pnl
     captured = now_dt.isoformat()
     with engine.begin() as conn:
-        # PostgreSQL does not auto-generate values for a plain INTEGER PRIMARY KEY.
-        # Allocate the snapshot id explicitly so this insert works on both PostgreSQL
-        # and SQLite and cannot break /api/cash before the cash balance is returned.
         snapshot_id = int(conn.execute(text("SELECT COALESCE(MAX(id),0)+1 FROM account_value_snapshots")).scalar() or 1)
-        conn.execute(text("INSERT INTO account_value_snapshots(id,captured_at,cash_value,holdings_value,total_value,contributed_capital,profit_loss) VALUES (:i,:d,:c,:h,:t,:k,:p)"),
-                     {"i":snapshot_id,"d":captured,"c":round(cash_value,2),"h":round(holdings_value,2),"t":round(total_value,2),"k":round(contributed,2),"p":round(total_value-contributed,2)})
+        conn.execute(text("INSERT INTO account_value_snapshots(id,captured_at,cash_value,holdings_value,total_value,contributed_capital,profit_loss,realized_pnl,unrealized_pnl) VALUES (:i,:d,:c,:h,:t,:k,:p,:r,:u)"),
+                     {"i":snapshot_id,"d":captured,"c":round(cash_value,2),"h":round(holdings_value,2),"t":round(total_value,2),"k":0.0,"p":round(total_pnl,2),"r":round(realized_pnl,2),"u":round(unrealized_pnl,2)})
 
 @app.get("/api/cash")
 def get_strategy_cash():
@@ -1862,11 +1875,26 @@ def get_strategy_cash():
     with engine.connect() as conn:
         state = conn.execute(text("SELECT total_cash,reserved_cash,updated_at FROM strategy_cash_state WHERE id=1")).first()
         rows = conn.execute(text("SELECT id,action,amount,note,created_at,total_after,reserved_after FROM strategy_cash_transactions ORDER BY id DESC LIMIT 100")).all()
-        history = conn.execute(text("SELECT captured_at,cash_value,holdings_value,total_value,contributed_capital,profit_loss FROM account_value_snapshots ORDER BY captured_at ASC LIMIT 2000")).all()
+        history = conn.execute(text("SELECT captured_at,cash_value,holdings_value,total_value,contributed_capital,profit_loss,realized_pnl,unrealized_pnl FROM account_value_snapshots ORDER BY captured_at ASC LIMIT 2000")).all()
+        trades = conn.execute(text("SELECT ticker,shares,price,action FROM strategy_position_trades ORDER BY id ASC")).all()
     total = float(state[0]) if state else 10000.0
     reserved = float(state[1]) if state else 0.0
-    return {"total_cash":round(total,2),"reserved_cash":round(reserved,2),"available_cash":round(total-reserved,2),"updated_at":state[2] if state else None,
-            "history":[{"date":r[0],"cash":float(r[1]),"holdings":float(r[2]),"total_value":float(r[3]),"contributed_capital":float(r[4]),"profit_loss":float(r[5])} for r in history],
+    realized_pnl = 0.0
+    ledger_positions = {}
+    for ticker, shares, price, action in trades:
+        qty, px = float(shares or 0), float(price or 0)
+        st = ledger_positions.setdefault(ticker, {"shares": 0.0, "cost": 0.0})
+        if action == "sale":
+            avg_cost = st["cost"] / st["shares"] if st["shares"] > 0 else 0.0
+            realized_pnl += (px - avg_cost) * qty
+            st["shares"] = max(0.0, st["shares"] - qty)
+            st["cost"] = st["shares"] * avg_cost
+        else:
+            st["shares"] += qty
+            st["cost"] += qty * px
+    unrealized_pnl = sum(float(x.get("unrealized_pnl") or 0) for x in get_strategy_stocks().get("stocks", []))
+    return {"realized_pnl":round(realized_pnl,2),"unrealized_pnl":round(unrealized_pnl,2),"total_pnl":round(realized_pnl+unrealized_pnl,2),"total_cash":round(total,2),"reserved_cash":round(reserved,2),"available_cash":round(total-reserved,2),"updated_at":state[2] if state else None,
+            "history":[{"date":r[0],"cash":float(r[1]),"holdings":float(r[2]),"total_value":float(r[3]),"contributed_capital":float(r[4]),"profit_loss":float(r[5]),"total_pnl":float(r[5]),"realized_pnl":float(r[6]),"unrealized_pnl":float(r[7])} for r in history],
             "transactions":[{"id":r[0],"action":r[1],"amount":r[2],"note":r[3],"created_at":r[4],"total_after":r[5],"reserved_after":r[6]} for r in rows]}
 
 @app.post("/api/cash/transaction")
