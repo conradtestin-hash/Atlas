@@ -1366,6 +1366,7 @@ def refresh_status():
             "prices_updated_at": price_row[0] if price_row and price_row[0] else quote,
             "prices_refresh_status": price_row[1] if price_row else None,
             "prices_refresh_detail": price_row[2] if price_row else None,
+            "last_refresh_attempt_at": price_row[0] if price_row and price_row[0] else None,
             "latest_daily_price_date": daily,
             "recommendation_schedule": "Every 10 minutes during U.S. market hours"}
 
@@ -1385,7 +1386,14 @@ def refresh_prices(payload: dict[str, Any]):
     try:
         quotes = _download_intraday_quotes(tickers)
         if not quotes:
-            raise RuntimeError("Yahoo Finance did not return a newer intraday quote. Existing cached prices were preserved; the latest daily close remains available.")
+            detail = "Refresh request completed, but Yahoo Finance returned no newer intraday quotes. Existing cached prices were preserved; the daily price date may remain unchanged."
+            with engine.begin() as conn:
+                conn.execute(text("""INSERT INTO atlas_refresh_log(refresh_key,completed_at,status,detail)
+                    VALUES ('manual_prices',:at,'no_new_data',:detail)
+                    ON CONFLICT (refresh_key) DO UPDATE SET completed_at=excluded.completed_at,
+                    status=excluded.status,detail=excluded.detail"""), {"at": now, "detail": detail})
+            return {"requested": len(tickers), "updated": 0, "failed": tickers,
+                    "completed_at": now, "status": "no_new_data", "detail": detail}
         detail = f"Updated {len(quotes)} of {len(tickers)} requested symbols using the latest available 15-minute bars."
         with engine.begin() as conn:
             conn.execute(text("""INSERT INTO atlas_refresh_log(refresh_key,completed_at,status,detail)
