@@ -1305,3 +1305,9 @@ body {
 .myStrategy .purchaseLotInfo .levelLegend .currentLegend { color:#e5edf4; }
 .myStrategy .strategyPosition .levelLegend .currentLegend b,
 .myStrategy .purchaseLotInfo .levelLegend .currentLegend b { color:#e5edf4; }
+
+/* Recommendations: compact actionable signal directly beside the quant score. */
+.candidateWrap .scoreBox{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px}
+.candidateWrap .recommendSignal{display:inline-flex;align-items:center;justify-content:center;min-width:48px;padding:4px 8px;border-radius:999px;font-size:8px;font-weight:800;letter-spacing:.8px;line-height:1;border:1px solid transparent}
+.candidateWrap .recommendSignal.buy{color:#64d8ad;background:#123629;border-color:#28664f}
+.candidateWrap .recommendSignal.hold{color:#c4ced8;background:#1a2733;border-color:#344656}
