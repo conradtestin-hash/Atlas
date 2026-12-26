@@ -1352,51 +1352,49 @@ def start_daily_market_data_scheduler():
 
 
 
+@app.get("/api/refresh-status")
+def refresh_status():
+    with engine.connect() as conn:
+        row = conn.execute(text("SELECT completed_at FROM atlas_daily_refresh WHERE refresh_key='recommendations'")).first()
+        quote = conn.execute(text("SELECT MAX(fetched_at) FROM market_quote_cache")).scalar()
+    return {"recommendations_updated_at": row[0] if row and row[0] else None, "prices_updated_at": quote,
+            "recommendation_schedule": "Every 10 minutes during U.S. market hours"}
+
+
 def _daily_recommendation_refresh():
-    """Run the full saved-universe recommendation screen at 9:45 AM Eastern on weekdays."""
+    """Recalculate recommendations every 10 minutes during regular U.S. market hours."""
     eastern = ZoneInfo("America/New_York")
     while True:
         try:
             now = datetime.now(eastern)
-            if now.weekday() < 5 and (now.hour > 9 or (now.hour == 9 and now.minute >= 45)):
-                run_date = now.date().isoformat()
+            in_session = now.weekday() < 5 and ((now.hour > 9 or (now.hour == 9 and now.minute >= 30)) and now.hour < 16)
+            if in_session and now.minute % 10 == 0:
+                run_key = now.strftime("%Y-%m-%d %H:%M")
                 claimed = False
-                # Claim today's run in the shared database so multiple service
-                # workers/instances do not launch duplicate screens.
                 with engine.begin() as conn:
-                    row = conn.execute(text(
-                        "SELECT refresh_date FROM atlas_daily_refresh WHERE refresh_key='recommendations'"
-                    )).first()
+                    row = conn.execute(text("SELECT refresh_date FROM atlas_daily_refresh WHERE refresh_key='recommendations'")).first()
                     if not row:
-                        conn.execute(text(
-                            "INSERT INTO atlas_daily_refresh(refresh_key,refresh_date,queued_count,completed_at) "
-                            "VALUES ('recommendations',:d,0,NULL)"
-                        ), {"d": run_date})
+                        conn.execute(text("INSERT INTO atlas_daily_refresh(refresh_key,refresh_date,queued_count,completed_at) VALUES ('recommendations',:d,0,NULL)"), {"d": run_key})
                         claimed = True
-                    elif str(row[0]) != run_date:
-                        conn.execute(text(
-                            "UPDATE atlas_daily_refresh SET refresh_date=:d,queued_count=0,completed_at=NULL "
-                            "WHERE refresh_key='recommendations' AND refresh_date<>:d"
-                        ), {"d": run_date})
+                    elif str(row[0]) != run_key:
+                        conn.execute(text("UPDATE atlas_daily_refresh SET refresh_date=:d,queued_count=0,completed_at=NULL WHERE refresh_key='recommendations'"), {"d": run_key})
                         claimed = True
                 if claimed:
                     try:
                         _, strategy = current_strategy()
-                        # Do not run an empty or unconfigured universe.
                         symbols = [str(t).strip().upper() for t in strategy.get("universe", []) if str(t).strip()]
                         if symbols:
+                            _queue_market_data(symbols, "1y", 80)
+                            _start_market_data_worker()
                             screen({"strategy": strategy, "force_refresh": True})
                         with engine.begin() as conn:
-                            conn.execute(text(
-                                "UPDATE atlas_daily_refresh SET queued_count=:n,completed_at=:c "
-                                "WHERE refresh_key='recommendations' AND refresh_date=:d"
-                            ), {"n": len(symbols), "c": datetime.now(timezone.utc).isoformat(), "d": run_date})
+                            conn.execute(text("UPDATE atlas_daily_refresh SET queued_count=:n,completed_at=:c WHERE refresh_key='recommendations' AND refresh_date=:d"), {"n": len(symbols), "c": datetime.now(timezone.utc).isoformat(), "d": run_key})
                     except Exception:
                         logging.exception("Atlas scheduled recommendation refresh failed")
-            time.sleep(30)
+            time.sleep(20)
         except Exception:
             logging.exception("Atlas recommendation scheduler loop failed")
-            time.sleep(60)
+            time.sleep(30)
 
 
 @app.on_event("startup")
