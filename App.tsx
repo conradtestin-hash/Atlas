@@ -76,7 +76,7 @@ function App() {
   const [cashNote,setCashNote] = useState("");
   const [cashAction,setCashAction] = useState("deposit");
   const [cashBusy,setCashBusy] = useState(false);
-  const [cashChartMode,setCashChartMode] = useState<"value"|"pnl">("value");
+  const [cashChartMode,setCashChartMode] = useState<"value"|"pnl"|"unrealized"|"realized">("value");
   const [cashChartRange,setCashChartRange] = useState("ALL");
   const [universeCandidates,setUniverseCandidates] = useState<any[]>([]);
   const [universeBusy,setUniverseBusy] = useState(false);
@@ -284,7 +284,7 @@ function App() {
   const update=(key:keyof Strategy,value:any)=>{setStrategy(s=>({...s,[key]:value}));setSaved(false);};
   return <div className="shell">
     <aside className="sidebar">
-      <div className="brand"><div className="brandIcon"><Activity/></div><div><b>ATLAS</b><small>QUANTITATIVE INVESTING</small></div></div>
+      <div className="brand"><div className="brandIcon"><img src="/atlas-icon-512.png" alt="Atlas logo" /></div><div><b>ATLAS</b><small>QUANTITATIVE INVESTING</small></div></div>
       <div className="workspace"><span className="liveDot"/> PERSONAL WORKSPACE <ChevronDown size={13}/></div>
       <div className="navLabel">WORKSPACE</div>
       <nav>{nav.map(([name,target,Icon])=><button key={name} className={`navItem ${tab===target?"active":""}`} onClick={()=>setTab(target)}><Icon size={17}/>{name}</button>)}</nav>
