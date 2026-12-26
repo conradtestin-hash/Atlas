@@ -180,9 +180,6 @@ def init_db():
             provider TEXT PRIMARY KEY, cooldown_until REAL NOT NULL DEFAULT 0,
             last_error TEXT, updated_at TEXT NOT NULL
         )"""))
-        conn.execute(text("""CREATE TABLE IF NOT EXISTS atlas_refresh_log (
-            refresh_key TEXT PRIMARY KEY, completed_at TEXT, status TEXT, detail TEXT
-        )"""))
         conn.execute(text("""CREATE TABLE IF NOT EXISTS market_data_sync_queue (
             ticker TEXT PRIMARY KEY, period TEXT NOT NULL, min_observations INTEGER NOT NULL,
             status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
@@ -216,15 +213,8 @@ def init_db():
         conn.execute(text("""CREATE TABLE IF NOT EXISTS strategy_position_trades (
             id INTEGER PRIMARY KEY, ticker TEXT NOT NULL, shares REAL NOT NULL,
             price REAL NOT NULL, total_cost REAL NOT NULL, created_at TEXT NOT NULL,
-            action TEXT NOT NULL DEFAULT 'purchase',
-            entry REAL, stop REAL, target REAL, score REAL
+            action TEXT NOT NULL DEFAULT 'purchase'
         )"""))
-        # Add purchase-time recommendation snapshots to existing databases.
-        for column, sql_type in (("entry", "REAL"), ("stop", "REAL"), ("target", "REAL"), ("score", "REAL")):
-            try:
-                conn.execute(text(f"ALTER TABLE strategy_position_trades ADD COLUMN {column} {sql_type}"))
-            except Exception:
-                pass
         cash_count = conn.execute(text("SELECT COUNT(*) FROM strategy_cash_state WHERE id=1")).scalar() or 0
         if not cash_count:
             now = datetime.now(timezone.utc).isoformat()
@@ -237,6 +227,12 @@ def init_db():
         else:
             latest = conn.execute(text("SELECT version,config FROM strategies ORDER BY version DESC LIMIT 1")).first()
             if latest:
+                # Optional legacy-weight migration runs inside a savepoint. If a
+                # concurrent boot or pre-existing version makes the insert fail,
+                # roll back only this migration instead of poisoning the outer
+                # initialization transaction (which would make the next query
+                # fail with PostgreSQL InFailedSqlTransaction).
+                migration_tx = conn.begin_nested()
                 try:
                     saved = json.loads(latest[1])
                     legacy_weights = {"momentum":25,"relative_strength":20,"quality":20,"valuation":15,"risk":10,"liquidity":10}
@@ -245,11 +241,13 @@ def init_db():
                         migrated["weights"] = dict(DEFAULT["weights"])
                         new_version = int(latest[0]) + 1
                         conn.execute(
-                            text("INSERT INTO strategies(version,name,config,created_at) VALUES (:v,:n,:c,:d)"),
+                            text("INSERT INTO strategies(version,name,config,created_at) VALUES (:v,:n,:c,:d) ON CONFLICT (version) DO NOTHING"),
                             {"v": new_version, "n": migrated["name"], "c": json.dumps(migrated), "d": datetime.now(timezone.utc).isoformat()}
                         )
+                    migration_tx.commit()
                 except Exception:
-                    pass
+                    migration_tx.rollback()
+                    logging.exception("Optional legacy strategy-weight migration skipped")
     # Inspect after the table-creation transaction commits. A duplicate-column
     # ALTER caught inside a PostgreSQL transaction still aborts that transaction.
     trade_columns = {column["name"] for column in inspect(engine).get_columns("strategy_position_trades")}
@@ -1066,14 +1064,9 @@ def run_screen(strategy: dict, force_refresh: bool = False):
     )
 
     candidates.sort(key=lambda x: x["score"], reverse=True)
-    # One unified ranked recommendation list. The legacy primary/alternate
-    # settings are combined into a single recommendation count for compatibility.
-    recommendation_count = max(1, int(strategy.get("primary_count", 5)) + int(strategy.get("alternate_count", 0)))
-    selected = candidates[:recommendation_count]
-    alternates = []
+    selected = candidates[:strategy["primary_count"]]
+    alternates = [c for c in candidates if c["ticker"] not in {x["ticker"] for x in selected}][:strategy["alternate_count"]]
 
-    # Total strategy capital drives portfolio risk and concentration limits.
-    # Available cash is a separate constraint and must never redefine capital.
     risk_budget = strategy["capital"] * strategy["max_loss_pct"] / 100
     per_position = risk_budget / max(len(selected), 1)
     # Hard diversification guard: no single recommendation may consume more
@@ -1081,47 +1074,20 @@ def run_screen(strategy: dict, force_refresh: bool = False):
     # large share count. Unused cash remains unallocated rather than forcing
     # oversized concentration into the highest-ranked name.
     per_name_cap = strategy["capital"] * 0.20
-    available = max(0.0, float(strategy.get("available_cash", strategy["capital"])))
-    # Existing holdings count toward the target position and concentration cap.
-    # Only the incremental shares consume available cash during this screen.
-    with engine.connect() as conn:
-        existing_positions = {str(row[0]).upper(): float(row[1] or 0) for row in
-            conn.execute(text("SELECT ticker,shares FROM strategy_positions")).all()}
+    available = strategy["capital"]
     for c in selected:
         risk_per_share = max(c["entry"] - c["stop"], 0.01)
-        owned = max(0, int(existing_positions.get(str(c["ticker"]).upper(), 0)))
-        risk_total_shares = int(per_position / risk_per_share)
-        cap_total_shares = int(per_name_cap / c["entry"])
-        target_total_shares = min(risk_total_shares, cap_total_shares)
-        additional_cash_shares = int(available / c["entry"])
-        additional_shares = min(max(0, target_total_shares - owned), additional_cash_shares)
-        total_target_shares = owned + additional_shares
-        c["shares"] = max(0, total_target_shares)
+        shares = min(int(per_position / risk_per_share), int(per_name_cap / c["entry"]), int(available / c["entry"]))
+        c["shares"] = max(0, shares)
         c["allocation"] = round(c["shares"] * c["entry"], 2)
         c["planned_loss"] = round(c["shares"] * risk_per_share, 2)
         c["recommended_shares"] = c["shares"]
         c["position_cost"] = c["allocation"]
-        c["owned_shares"] = owned
-        c["additional_shares"] = additional_shares
-        if c["shares"] > 0:
-            limits = []
-            risk_shares = int(per_position / risk_per_share)
-            cap_shares = int(per_name_cap / c["entry"])
-            cash_shares = int(available / c["entry"])
-            if risk_shares <= cap_shares and risk_shares <= cash_shares: limits.append(f"stop-risk budget ({risk_shares} shares)")
-            if cap_shares <= risk_shares and cap_shares <= cash_shares: limits.append(f"20% single-stock cap (${per_name_cap:,.0f}; {cap_shares} shares)")
-            if cash_shares <= risk_shares and cash_shares <= cap_shares: limits.append(f"remaining strategy cash (${available:,.2f}; {cash_shares} shares)")
-            c["share_rationale"] = (f"Allocated {c['shares']} whole shares ({c['allocation']:,.2f}). Binding limit: "
-                f"{' and '.join(limits) if limits else 'combined portfolio constraints'}. Planned stop risk: ${c['planned_loss']:,.2f} "
-                f"against a per-position risk budget of ${per_position:,.2f}.")
-        else:
-            reasons = []
-            if int(per_position / risk_per_share) < 1: reasons.append(f"one share would exceed the per-position stop-risk budget (${per_position:,.2f}; estimated one-share risk ${risk_per_share:,.2f})")
-            if int(per_name_cap / c["entry"]) < 1: reasons.append(f"one share exceeds the 20% single-stock cap (${per_name_cap:,.2f})")
-            if owned < target_total_shares and int(available / c["entry"]) < 1: reasons.append(f"remaining strategy cash (${available:,.2f}) cannot fund one additional share")
-            c["share_rationale"] = "No allocation: " + ("; ".join(reasons) if reasons else "the combined portfolio constraints leave no whole-share position") + "."
-        c["category"] = "Recommended"
-        available -= round(additional_shares * c["entry"], 2)
+        c["share_rationale"] = (f"{c['shares']} whole shares: limited by the per-position loss budget, available capital, "
+            f"and a 20% maximum single-stock allocation cap (${per_name_cap:,.2f}). "
+            f"Planned stop risk is ${c['planned_loss']:,.2f}.")
+        c["category"] = "Primary"
+        available -= c["allocation"]
     for c in alternates:
         c["category"] = "Alternate"
         risk_per_share = max(c["entry"] - c["stop"], 0.01)
@@ -1131,20 +1097,14 @@ def run_screen(strategy: dict, force_refresh: bool = False):
         c["allocation"] = round(c["shares"] * c["entry"], 2)
         c["position_cost"] = c["allocation"]
         c["planned_loss"] = round(c["shares"] * risk_per_share, 2)
-        if c["shares"] > 0:
-            c["share_rationale"] = (f"Alternate — not funded in the current portfolio. If promoted, illustrative sizing is {c['shares']} whole shares "
-                f"(${c['allocation']:,.2f}), constrained by the per-position stop-risk budget (${per_position:,.2f}) and 20% single-stock cap (${per_name_cap:,.2f}).")
-        else:
-            reasons = []
-            if int(per_position / risk_per_share) < 1: reasons.append(f"one share exceeds the per-position stop-risk budget (${per_position:,.2f})")
-            if int(per_name_cap / max(c["entry"], 0.01)) < 1: reasons.append(f"one share exceeds the 20% single-stock cap (${per_name_cap:,.2f})")
-            c["share_rationale"] = "Alternate — not funded. " + ("; ".join(reasons) if reasons else "No whole-share illustrative size under current risk and allocation limits") + "."
+        c["share_rationale"] = (f"Illustrative allocation if promoted: {c['shares']} whole shares, "
+            f"sized against the per-position risk budget. It is not included in current planned allocation.")
 
     summary = {
         "screened": len(tickers),
         "qualified": len(candidates),
         "allocated": round(sum(x["allocation"] for x in selected), 2),
-        "reserve": round(max(0, float(strategy.get("available_cash", strategy["capital"])) - sum(x["allocation"] for x in selected)), 2),
+        "reserve": round(max(0, strategy["capital"] - sum(x["allocation"] for x in selected)), 2),
         "planned_loss": round(sum(x["planned_loss"] for x in selected), 2),
         "target_profit": round(sum(x["shares"] * (x["target"] - x["entry"]) for x in selected), 2)
     }
@@ -1375,96 +1335,51 @@ def start_daily_market_data_scheduler():
 
 
 
-@app.get("/api/refresh-status")
-def refresh_status():
-    with engine.connect() as conn:
-        row = conn.execute(text("SELECT completed_at FROM atlas_daily_refresh WHERE refresh_key='recommendations'")).first()
-        price_row = conn.execute(text("SELECT completed_at,status,detail FROM atlas_refresh_log WHERE refresh_key='manual_prices'")).first()
-        quote = conn.execute(text("SELECT MAX(fetched_at) FROM market_quote_cache")).scalar()
-        daily = conn.execute(text("SELECT MAX(price_date) FROM market_price_cache")).scalar()
-    return {"recommendations_updated_at": row[0] if row and row[0] else None,
-            "prices_updated_at": price_row[0] if price_row and price_row[0] else quote,
-            "prices_refresh_status": price_row[1] if price_row else None,
-            "prices_refresh_detail": price_row[2] if price_row else None,
-            "last_refresh_attempt_at": price_row[0] if price_row and price_row[0] else None,
-            "latest_daily_price_date": daily,
-            "recommendation_schedule": "Every 10 minutes during U.S. market hours"}
-
-
-@app.post("/api/market-data/refresh-prices")
-def refresh_prices(payload: dict[str, Any]):
-    """Fast price-only refresh: one batched intraday request, no history queue or screening."""
-    raw = payload.get("tickers") or []
-    if not isinstance(raw, list):
-        raise HTTPException(422, "Tickers must be a list.")
-    tickers = list(dict.fromkeys(str(t).strip().upper() for t in raw if str(t).strip()))
-    if not tickers or len(tickers) > 100:
-        raise HTTPException(422, "Refresh between 1 and 100 tickers at a time.")
-    if any(not t.replace("-", "").replace(".", "").isalnum() for t in tickers):
-        raise HTTPException(422, "One or more ticker symbols are invalid.")
-    now = datetime.now(timezone.utc).isoformat()
-    try:
-        quotes = _download_intraday_quotes(tickers)
-        if not quotes:
-            detail = "Refresh request completed, but Yahoo Finance returned no newer intraday quotes. Existing cached prices were preserved; the daily price date may remain unchanged."
-            with engine.begin() as conn:
-                conn.execute(text("""INSERT INTO atlas_refresh_log(refresh_key,completed_at,status,detail)
-                    VALUES ('manual_prices',:at,'no_new_data',:detail)
-                    ON CONFLICT (refresh_key) DO UPDATE SET completed_at=excluded.completed_at,
-                    status=excluded.status,detail=excluded.detail"""), {"at": now, "detail": detail})
-            return {"requested": len(tickers), "updated": 0, "failed": tickers,
-                    "completed_at": now, "status": "no_new_data", "detail": detail}
-        detail = f"Updated {len(quotes)} of {len(tickers)} requested symbols using the latest available 15-minute bars."
-        with engine.begin() as conn:
-            conn.execute(text("""INSERT INTO atlas_refresh_log(refresh_key,completed_at,status,detail)
-                VALUES ('manual_prices',:at,'success',:detail)
-                ON CONFLICT (refresh_key) DO UPDATE SET completed_at=excluded.completed_at,
-                status=excluded.status,detail=excluded.detail"""), {"at": now, "detail": detail})
-        return {"requested": len(tickers), "updated": len(quotes), "failed": [t for t in tickers if t not in quotes],
-                "completed_at": now, "detail": detail}
-    except Exception as exc:
-        with engine.begin() as conn:
-            conn.execute(text("""INSERT INTO atlas_refresh_log(refresh_key,completed_at,status,detail)
-                VALUES ('manual_prices',:at,'failed',:detail)
-                ON CONFLICT (refresh_key) DO UPDATE SET completed_at=excluded.completed_at,
-                status=excluded.status,detail=excluded.detail"""), {"at": now, "detail": str(exc)[:500]})
-        raise HTTPException(503, f"Price-only refresh failed: {exc}")
-
-
 def _daily_recommendation_refresh():
-    """Recalculate recommendations every 10 minutes during regular U.S. market hours."""
+    """Run the full saved-universe recommendation screen at 9:45 AM Eastern on weekdays."""
     eastern = ZoneInfo("America/New_York")
     while True:
         try:
             now = datetime.now(eastern)
-            in_session = now.weekday() < 5 and ((now.hour > 9 or (now.hour == 9 and now.minute >= 30)) and now.hour < 16)
-            if in_session and now.minute % 10 == 0:
-                run_key = now.strftime("%Y-%m-%d %H:%M")
+            if now.weekday() < 5 and (now.hour > 9 or (now.hour == 9 and now.minute >= 45)):
+                run_date = now.date().isoformat()
                 claimed = False
+                # Claim today's run in the shared database so multiple service
+                # workers/instances do not launch duplicate screens.
                 with engine.begin() as conn:
-                    row = conn.execute(text("SELECT refresh_date FROM atlas_daily_refresh WHERE refresh_key='recommendations'")).first()
+                    row = conn.execute(text(
+                        "SELECT refresh_date FROM atlas_daily_refresh WHERE refresh_key='recommendations'"
+                    )).first()
                     if not row:
-                        conn.execute(text("INSERT INTO atlas_daily_refresh(refresh_key,refresh_date,queued_count,completed_at) VALUES ('recommendations',:d,0,NULL)"), {"d": run_key})
+                        conn.execute(text(
+                            "INSERT INTO atlas_daily_refresh(refresh_key,refresh_date,queued_count,completed_at) "
+                            "VALUES ('recommendations',:d,0,NULL)"
+                        ), {"d": run_date})
                         claimed = True
-                    elif str(row[0]) != run_key:
-                        conn.execute(text("UPDATE atlas_daily_refresh SET refresh_date=:d,queued_count=0,completed_at=NULL WHERE refresh_key='recommendations'"), {"d": run_key})
+                    elif str(row[0]) != run_date:
+                        conn.execute(text(
+                            "UPDATE atlas_daily_refresh SET refresh_date=:d,queued_count=0,completed_at=NULL "
+                            "WHERE refresh_key='recommendations' AND refresh_date<>:d"
+                        ), {"d": run_date})
                         claimed = True
                 if claimed:
                     try:
                         _, strategy = current_strategy()
+                        # Do not run an empty or unconfigured universe.
                         symbols = [str(t).strip().upper() for t in strategy.get("universe", []) if str(t).strip()]
                         if symbols:
-                            _queue_market_data(symbols, "1y", 80)
-                            _start_market_data_worker()
                             screen({"strategy": strategy, "force_refresh": True})
                         with engine.begin() as conn:
-                            conn.execute(text("UPDATE atlas_daily_refresh SET queued_count=:n,completed_at=:c WHERE refresh_key='recommendations' AND refresh_date=:d"), {"n": len(symbols), "c": datetime.now(timezone.utc).isoformat(), "d": run_key})
+                            conn.execute(text(
+                                "UPDATE atlas_daily_refresh SET queued_count=:n,completed_at=:c "
+                                "WHERE refresh_key='recommendations' AND refresh_date=:d"
+                            ), {"n": len(symbols), "c": datetime.now(timezone.utc).isoformat(), "d": run_date})
                     except Exception:
                         logging.exception("Atlas scheduled recommendation refresh failed")
-            time.sleep(20)
+            time.sleep(30)
         except Exception:
             logging.exception("Atlas recommendation scheduler loop failed")
-            time.sleep(30)
+            time.sleep(60)
 
 
 @app.on_event("startup")
@@ -1566,6 +1481,34 @@ def market_data_status():
             "cache_storage":"DATABASE_URL (PostgreSQL on Railway recommended)"}
 
 
+@app.post("/api/market-data/refresh-prices")
+def refresh_prices(payload: dict[str, Any]):
+    """Explicitly queue a fresh daily-price download for the requested tickers."""
+    raw = payload.get("tickers") or []
+    if not isinstance(raw, list):
+        raise HTTPException(422, "Tickers must be a list.")
+    tickers = list(dict.fromkeys(str(t).strip().upper() for t in raw if str(t).strip()))
+    if not tickers:
+        raise HTTPException(422, "At least one ticker is required.")
+    if len(tickers) > 500:
+        raise HTTPException(422, "Refresh up to 500 tickers at a time.")
+    if any(not t.replace("-", "").replace(".", "").isalnum() for t in tickers):
+        raise HTTPException(422, "One or more ticker symbols are invalid.")
+    _queue_market_data(tickers, "1y", 80)
+    _start_market_data_worker()
+    with engine.connect() as conn:
+        rows = conn.execute(text(
+            "SELECT ticker,status,last_error FROM market_data_sync_queue WHERE ticker IN (" +
+            ",".join(f":t{i}" for i in range(len(tickers))) + ")"
+        ), {f"t{i}": t for i, t in enumerate(tickers)}).all()
+    states = {r[0]: {"status": r[1], "error": r[2]} for r in rows}
+    cooldown = _provider_cooldown_until()
+    return {"tickers": tickers, "states": states, "request_interval_seconds": int(_MARKET_DATA_REQUEST_INTERVAL_SECONDS),
+            "batch_size": _MARKET_DATA_BATCH_SIZE,
+            "cooldown_until": cooldown if cooldown > time.time() else None,
+            "message": "Daily history and latest available 15-minute quote refresh queued in small batches."}
+
+
 @app.get("/api/market-data/refresh-prices/status")
 def refresh_prices_status(tickers: str):
     symbols = list(dict.fromkeys(t.strip().upper() for t in tickers.split(",") if t.strip()))
@@ -1658,10 +1601,10 @@ def get_strategy_stocks():
             price_date=intraday[1] if use_intraday else (quote[1] if quote else rec.get("data_as_of"))
             price_source="15m" if use_intraday else "daily"
             pos=conn.execute(text("SELECT shares,average_cost,first_purchase_at FROM strategy_positions WHERE ticker=:t"),{"t":r[0]}).first()
-            trades=conn.execute(text("""SELECT id,shares,price,total_cost,created_at,action,entry,stop,target,score
+            trades=conn.execute(text("""SELECT id,shares,price,total_cost,created_at,action
                 FROM strategy_position_trades WHERE ticker=:t ORDER BY id ASC"""),{"t":r[0]}).all()
             trade_items=[{"id":int(t[0]),"shares":float(t[1]),"price":float(t[2]),
-                          "total":float(t[3]),"created_at":t[4],"action":t[5],"entry":t[6],"stop":t[7],"target":t[8],"score":t[9]} for t in trades]
+                          "total":float(t[3]),"created_at":t[4],"action":t[5]} for t in trades]
             shares=float(pos[0]) if pos else 0.0
             avg=float(pos[1]) if pos else None
             market_value=shares*float(latest_price) if shares and latest_price else 0.0
@@ -1669,7 +1612,7 @@ def get_strategy_stocks():
             pnl=market_value-cost_basis
             output.append({"ticker":r[0],"added_at":r[1],"recommendation":rec,
                            "current_price":round(float(latest_price),2) if latest_price is not None else None,
-                           "price_as_of":price_date,"price_source":price_source,"price_fetched_at":intraday[2] if use_intraday else None,"shares_owned":shares,"average_purchase_price":round(avg,2) if avg is not None else None,
+                           "price_as_of":price_date,"price_source":price_source,"shares_owned":shares,"average_purchase_price":round(avg,2) if avg is not None else None,
                            "cost_basis":round(cost_basis,2),"market_value":round(market_value,2),
                            "unrealized_pnl":round(pnl,2),"unrealized_pnl_pct":round(pnl/cost_basis*100,2) if cost_basis else None,
                            "first_purchase_at":pos[2] if pos else None,
@@ -1876,13 +1819,13 @@ def screen(payload:dict[str,Any]):
         strategy=StrategyPayload(**payload.get("strategy",{})).model_dump()
     except Exception as e:
         raise HTTPException(422,str(e))
-    # Preserve configured total strategy capital for risk and concentration
-    # calculations. Ledger cash is passed separately as the spendable limit.
+    # Use cash actually available in the ledger, not the original model capital.
+    # Reserved cash is excluded from candidate position sizing.
     with engine.connect() as conn:
         cash_state=conn.execute(text("SELECT total_cash,reserved_cash FROM strategy_cash_state WHERE id=1")).first()
-    strategy["available_cash"] = (max(0.0, round(float(cash_state[0])-float(cash_state[1]),2))
-                                   if cash_state else float(strategy["capital"]))
-    if strategy["available_cash"] <= 0:
+    if cash_state:
+        strategy["capital"] = max(0.0, round(float(cash_state[0])-float(cash_state[1]),2))
+    if strategy["capital"] <= 0:
         raise HTTPException(400,"No available cash to allocate. Add cash or release a reserve first.")
     result=run_screen(strategy, force_refresh=bool(payload.get("force_refresh", False)))
     version,_=current_strategy()
