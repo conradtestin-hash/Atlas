@@ -1849,8 +1849,12 @@ def capture_account_value_snapshot(force:bool=False):
     total_value = cash_value + holdings_value
     captured = now_dt.isoformat()
     with engine.begin() as conn:
-        conn.execute(text("INSERT INTO account_value_snapshots(captured_at,cash_value,holdings_value,total_value,contributed_capital,profit_loss) VALUES (:d,:c,:h,:t,:k,:p)"),
-                     {"d":captured,"c":round(cash_value,2),"h":round(holdings_value,2),"t":round(total_value,2),"k":round(contributed,2),"p":round(total_value-contributed,2)})
+        # PostgreSQL does not auto-generate values for a plain INTEGER PRIMARY KEY.
+        # Allocate the snapshot id explicitly so this insert works on both PostgreSQL
+        # and SQLite and cannot break /api/cash before the cash balance is returned.
+        snapshot_id = int(conn.execute(text("SELECT COALESCE(MAX(id),0)+1 FROM account_value_snapshots")).scalar() or 1)
+        conn.execute(text("INSERT INTO account_value_snapshots(id,captured_at,cash_value,holdings_value,total_value,contributed_capital,profit_loss) VALUES (:i,:d,:c,:h,:t,:k,:p)"),
+                     {"i":snapshot_id,"d":captured,"c":round(cash_value,2),"h":round(holdings_value,2),"t":round(total_value,2),"k":round(contributed,2),"p":round(total_value-contributed,2)})
 
 @app.get("/api/cash")
 def get_strategy_cash():
