@@ -1321,3 +1321,42 @@ body {
 @media(max-width:600px){.accountChartPanel{padding:12px}.accountChartHead{display:grid}.chartToggle{width:100%}.chartToggle button{flex:1}.accountChart{height:205px}}
 /* Keep the full Recommendations tab label on one line on narrow phones. */
 @media(max-width:600px){.navItem,.navItem.active,.navItem:not(.active){font-size:8px!important;letter-spacing:-.2px;white-space:nowrap;overflow-wrap:normal;gap:4px}.navItem svg{width:17px;height:17px}}
+
+/* Final iPhone PWA navigation and safe-area layout */
+@media (max-width: 600px) {
+  .sidebar {
+    left: 0 !important;
+    right: 0 !important;
+    width: 100vw !important;
+    padding-left: max(8px, env(safe-area-inset-left)) !important;
+    padding-right: max(8px, env(safe-area-inset-right)) !important;
+  }
+  .sidebar nav {
+    display: grid !important;
+    width: 100% !important;
+    grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+    gap: 4px !important;
+  }
+  .sidebar nav .navItem,
+  .sidebar nav .navItem.active,
+  .sidebar nav .navItem:not(.active) {
+    width: 100% !important;
+    min-width: 0 !important;
+    font-size: 12px !important;
+    line-height: 1.15 !important;
+    letter-spacing: 0 !important;
+    white-space: nowrap !important;
+    overflow: hidden !important;
+    text-overflow: clip !important;
+    padding-left: 2px !important;
+    padding-right: 2px !important;
+  }
+  .sidebar nav .navItem svg { width: 19px !important; height: 19px !important; }
+  .topbar {
+    top: 0 !important;
+    padding-top: env(safe-area-inset-top) !important;
+    height: calc(54px + env(safe-area-inset-top)) !important;
+    min-height: calc(54px + env(safe-area-inset-top)) !important;
+  }
+  .content { padding-top: 16px !important; }
+}
