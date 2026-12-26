@@ -1360,3 +1360,28 @@ body {
   }
   .content { padding-top: 16px !important; }
 }
+
+/* Fit all four mobile navigation labels inside their equal-width tabs. */
+@media (max-width: 600px) {
+  .sidebar nav {
+    grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+    gap: 2px !important;
+  }
+  .sidebar nav .navItem,
+  .sidebar nav .navItem.active,
+  .sidebar nav .navItem:not(.active) {
+    box-sizing: border-box !important;
+    padding-left: 1px !important;
+    padding-right: 1px !important;
+    font-size: 10px !important;
+    font-weight: 600 !important;
+    letter-spacing: -0.25px !important;
+    text-align: center !important;
+    white-space: nowrap !important;
+    overflow: visible !important;
+    text-overflow: clip !important;
+  }
+  .sidebar nav .navItem svg {
+    flex: 0 0 auto !important;
+  }
+}
