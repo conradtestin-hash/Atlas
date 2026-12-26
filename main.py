@@ -1075,9 +1075,23 @@ def run_screen(strategy: dict, force_refresh: bool = False):
         c["planned_loss"] = round(c["shares"] * risk_per_share, 2)
         c["recommended_shares"] = c["shares"]
         c["position_cost"] = c["allocation"]
-        c["share_rationale"] = (f"{c['shares']} whole shares: limited by the per-position loss budget, available capital, "
-            f"and a 20% maximum single-stock allocation cap (${per_name_cap:,.2f}). "
-            f"Planned stop risk is ${c['planned_loss']:,.2f}.")
+        if c["shares"] > 0:
+            limits = []
+            risk_shares = int(per_position / risk_per_share)
+            cap_shares = int(per_name_cap / c["entry"])
+            cash_shares = int(available / c["entry"])
+            if risk_shares <= cap_shares and risk_shares <= cash_shares: limits.append(f"stop-risk budget ({risk_shares} shares)")
+            if cap_shares <= risk_shares and cap_shares <= cash_shares: limits.append(f"20% single-stock cap (${per_name_cap:,.0f}; {cap_shares} shares)")
+            if cash_shares <= risk_shares and cash_shares <= cap_shares: limits.append(f"remaining strategy cash (${available:,.2f}; {cash_shares} shares)")
+            c["share_rationale"] = (f"Allocated {c['shares']} whole shares ({c['allocation']:,.2f}). Binding limit: "
+                f"{' and '.join(limits) if limits else 'combined portfolio constraints'}. Planned stop risk: ${c['planned_loss']:,.2f} "
+                f"against a per-position risk budget of ${per_position:,.2f}.")
+        else:
+            reasons = []
+            if int(per_position / risk_per_share) < 1: reasons.append(f"one share would exceed the per-position stop-risk budget (${per_position:,.2f}; estimated one-share risk ${risk_per_share:,.2f})")
+            if int(per_name_cap / c["entry"]) < 1: reasons.append(f"one share exceeds the 20% single-stock cap (${per_name_cap:,.2f})")
+            if int(available / c["entry"]) < 1: reasons.append(f"remaining strategy cash (${available:,.2f}) cannot fund one share")
+            c["share_rationale"] = "No allocation: " + ("; ".join(reasons) if reasons else "the combined portfolio constraints leave no whole-share position") + "."
         c["category"] = "Primary"
         available -= c["allocation"]
     for c in alternates:
@@ -1089,8 +1103,14 @@ def run_screen(strategy: dict, force_refresh: bool = False):
         c["allocation"] = round(c["shares"] * c["entry"], 2)
         c["position_cost"] = c["allocation"]
         c["planned_loss"] = round(c["shares"] * risk_per_share, 2)
-        c["share_rationale"] = (f"Illustrative allocation if promoted: {c['shares']} whole shares, "
-            f"sized against the per-position risk budget. It is not included in current planned allocation.")
+        if c["shares"] > 0:
+            c["share_rationale"] = (f"Alternate — not funded in the current portfolio. If promoted, illustrative sizing is {c['shares']} whole shares "
+                f"(${c['allocation']:,.2f}), constrained by the per-position stop-risk budget (${per_position:,.2f}) and 20% single-stock cap (${per_name_cap:,.2f}).")
+        else:
+            reasons = []
+            if int(per_position / risk_per_share) < 1: reasons.append(f"one share exceeds the per-position stop-risk budget (${per_position:,.2f})")
+            if int(per_name_cap / max(c["entry"], 0.01)) < 1: reasons.append(f"one share exceeds the 20% single-stock cap (${per_name_cap:,.2f})")
+            c["share_rationale"] = "Alternate — not funded. " + ("; ".join(reasons) if reasons else "No whole-share illustrative size under current risk and allocation limits") + "."
 
     summary = {
         "screened": len(tickers),
