@@ -1269,30 +1269,3 @@ body {
   .myStrategy .purchaseLot { gap: 8px; padding: 11px 12px; }
   .myStrategy .purchaseLotInfo .levelLegend { gap: 8px 12px; }
 }
-
-/* My Strategy mobile repair: activate the scoped compact rules and remove dead space. */
-.myStrategy .strategyPosition { min-width:0; }
-.myStrategy .strategyPositionPlanRow { grid-template-columns:minmax(0,auto) minmax(0,1fr); align-items:center; gap:8px; }
-.myStrategy .strategyPositionPlanRow .strategyActionRow { min-height:0; padding:9px 10px; justify-content:center; }
-.myStrategy .strategyPositionPlanRow .savedSharePlan { min-height:0; padding:9px 11px; }
-.myStrategy .strategyPositionPlanRow .savedSharePlan small { margin:0; line-height:1.25; }
-.myStrategy .strategyPosition .levelLegend { display:flex; flex-wrap:wrap; gap:7px 13px; padding:7px 0 2px; margin:0; border:0; background:transparent; }
-.myStrategy .strategyPosition .levelLegend > span { display:inline-flex; align-items:baseline; gap:4px; min-width:0; padding:0; background:transparent; font-size:9px; }
-.myStrategy .strategyPosition .levelLegend b { display:inline; margin:0; font-size:11px; }
-.myStrategy .strategyPosition > .levelTrack { height:18px; margin:2px 5px 8px; }
-.myStrategy .purchaseLot { display:flex; flex-direction:column; align-items:stretch; gap:9px; padding:12px; }
-.myStrategy .purchaseLotInfo { display:flex; flex-direction:column; align-items:stretch; gap:6px; }
-.myStrategy .purchaseLotInfo .levelLegend { display:flex; flex-wrap:wrap; gap:6px 12px; padding:5px 0 0; }
-.myStrategy .purchaseLotInfo .levelTrack { margin:0 5px; }
-.myStrategy .purchaseLotActions { display:flex; flex-direction:row; justify-content:flex-start; gap:8px; width:100%; }
-.myStrategy .purchaseLotActions button { flex:0 0 auto; min-width:92px; min-height:38px; }
-.myStrategy .positionPerformance { margin:10px 0; }
-.myStrategy .strategyOutcomeRow { display:none !important; }
-@media(max-width:650px) {
-  .myStrategy .strategyPositionPlanRow { grid-template-columns:minmax(0,auto) minmax(0,1fr); }
-  .myStrategy .strategyPositionPlanRow .strategyActionRow,
-  .myStrategy .strategyPositionPlanRow .savedSharePlan { min-height:0; }
-  .myStrategy .purchaseLot { padding:11px 12px; }
-  .myStrategy .purchaseLotActions { flex-direction:row; }
-  .myStrategy .purchaseLotActions button { flex:0 1 auto; }
-}
