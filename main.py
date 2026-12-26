@@ -1056,9 +1056,14 @@ def run_screen(strategy: dict, force_refresh: bool = False):
     )
 
     candidates.sort(key=lambda x: x["score"], reverse=True)
-    selected = candidates[:strategy["primary_count"]]
-    alternates = [c for c in candidates if c["ticker"] not in {x["ticker"] for x in selected}][:strategy["alternate_count"]]
+    # One unified ranked recommendation list. The legacy primary/alternate
+    # settings are combined into a single recommendation count for compatibility.
+    recommendation_count = max(1, int(strategy.get("primary_count", 5)) + int(strategy.get("alternate_count", 0)))
+    selected = candidates[:recommendation_count]
+    alternates = []
 
+    # Total strategy capital drives portfolio risk and concentration limits.
+    # Available cash is a separate constraint and must never redefine capital.
     risk_budget = strategy["capital"] * strategy["max_loss_pct"] / 100
     per_position = risk_budget / max(len(selected), 1)
     # Hard diversification guard: no single recommendation may consume more
@@ -1066,7 +1071,7 @@ def run_screen(strategy: dict, force_refresh: bool = False):
     # large share count. Unused cash remains unallocated rather than forcing
     # oversized concentration into the highest-ranked name.
     per_name_cap = strategy["capital"] * 0.20
-    available = strategy["capital"]
+    available = max(0.0, float(strategy.get("available_cash", strategy["capital"])))
     for c in selected:
         risk_per_share = max(c["entry"] - c["stop"], 0.01)
         shares = min(int(per_position / risk_per_share), int(per_name_cap / c["entry"]), int(available / c["entry"]))
@@ -1092,7 +1097,7 @@ def run_screen(strategy: dict, force_refresh: bool = False):
             if int(per_name_cap / c["entry"]) < 1: reasons.append(f"one share exceeds the 20% single-stock cap (${per_name_cap:,.2f})")
             if int(available / c["entry"]) < 1: reasons.append(f"remaining strategy cash (${available:,.2f}) cannot fund one share")
             c["share_rationale"] = "No allocation: " + ("; ".join(reasons) if reasons else "the combined portfolio constraints leave no whole-share position") + "."
-        c["category"] = "Primary"
+        c["category"] = "Recommended"
         available -= c["allocation"]
     for c in alternates:
         c["category"] = "Alternate"
@@ -1116,7 +1121,7 @@ def run_screen(strategy: dict, force_refresh: bool = False):
         "screened": len(tickers),
         "qualified": len(candidates),
         "allocated": round(sum(x["allocation"] for x in selected), 2),
-        "reserve": round(max(0, strategy["capital"] - sum(x["allocation"] for x in selected)), 2),
+        "reserve": round(max(0, float(strategy.get("available_cash", strategy["capital"])) - sum(x["allocation"] for x in selected)), 2),
         "planned_loss": round(sum(x["planned_loss"] for x in selected), 2),
         "target_profit": round(sum(x["shares"] * (x["target"] - x["entry"]) for x in selected), 2)
     }
@@ -1624,7 +1629,7 @@ def get_strategy_stocks():
             pnl=market_value-cost_basis
             output.append({"ticker":r[0],"added_at":r[1],"recommendation":rec,
                            "current_price":round(float(latest_price),2) if latest_price is not None else None,
-                           "price_as_of":price_date,"price_source":price_source,"shares_owned":shares,"average_purchase_price":round(avg,2) if avg is not None else None,
+                           "price_as_of":price_date,"price_source":price_source,"price_fetched_at":intraday[2] if use_intraday else None,"shares_owned":shares,"average_purchase_price":round(avg,2) if avg is not None else None,
                            "cost_basis":round(cost_basis,2),"market_value":round(market_value,2),
                            "unrealized_pnl":round(pnl,2),"unrealized_pnl_pct":round(pnl/cost_basis*100,2) if cost_basis else None,
                            "first_purchase_at":pos[2] if pos else None,
@@ -1831,13 +1836,13 @@ def screen(payload:dict[str,Any]):
         strategy=StrategyPayload(**payload.get("strategy",{})).model_dump()
     except Exception as e:
         raise HTTPException(422,str(e))
-    # Use cash actually available in the ledger, not the original model capital.
-    # Reserved cash is excluded from candidate position sizing.
+    # Preserve configured total strategy capital for risk and concentration
+    # calculations. Ledger cash is passed separately as the spendable limit.
     with engine.connect() as conn:
         cash_state=conn.execute(text("SELECT total_cash,reserved_cash FROM strategy_cash_state WHERE id=1")).first()
-    if cash_state:
-        strategy["capital"] = max(0.0, round(float(cash_state[0])-float(cash_state[1]),2))
-    if strategy["capital"] <= 0:
+    strategy["available_cash"] = (max(0.0, round(float(cash_state[0])-float(cash_state[1]),2))
+                                   if cash_state else float(strategy["capital"]))
+    if strategy["available_cash"] <= 0:
         raise HTTPException(400,"No available cash to allocate. Add cash or release a reserve first.")
     result=run_screen(strategy, force_refresh=bool(payload.get("force_refresh", False)))
     version,_=current_strategy()
