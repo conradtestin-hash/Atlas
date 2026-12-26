@@ -180,6 +180,9 @@ def init_db():
             provider TEXT PRIMARY KEY, cooldown_until REAL NOT NULL DEFAULT 0,
             last_error TEXT, updated_at TEXT NOT NULL
         )"""))
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS atlas_refresh_log (
+            refresh_key TEXT PRIMARY KEY, completed_at TEXT, status TEXT, detail TEXT
+        )"""))
         conn.execute(text("""CREATE TABLE IF NOT EXISTS market_data_sync_queue (
             ticker TEXT PRIMARY KEY, period TEXT NOT NULL, min_observations INTEGER NOT NULL,
             status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
@@ -1356,9 +1359,48 @@ def start_daily_market_data_scheduler():
 def refresh_status():
     with engine.connect() as conn:
         row = conn.execute(text("SELECT completed_at FROM atlas_daily_refresh WHERE refresh_key='recommendations'")).first()
+        price_row = conn.execute(text("SELECT completed_at,status,detail FROM atlas_refresh_log WHERE refresh_key='manual_prices'")).first()
         quote = conn.execute(text("SELECT MAX(fetched_at) FROM market_quote_cache")).scalar()
-    return {"recommendations_updated_at": row[0] if row and row[0] else None, "prices_updated_at": quote,
+        daily = conn.execute(text("SELECT MAX(price_date) FROM market_price_cache")).scalar()
+    return {"recommendations_updated_at": row[0] if row and row[0] else None,
+            "prices_updated_at": price_row[0] if price_row and price_row[0] else quote,
+            "prices_refresh_status": price_row[1] if price_row else None,
+            "prices_refresh_detail": price_row[2] if price_row else None,
+            "latest_daily_price_date": daily,
             "recommendation_schedule": "Every 10 minutes during U.S. market hours"}
+
+
+@app.post("/api/market-data/refresh-prices")
+def refresh_prices(payload: dict[str, Any]):
+    """Fast price-only refresh: one batched intraday request, no history queue or screening."""
+    raw = payload.get("tickers") or []
+    if not isinstance(raw, list):
+        raise HTTPException(422, "Tickers must be a list.")
+    tickers = list(dict.fromkeys(str(t).strip().upper() for t in raw if str(t).strip()))
+    if not tickers or len(tickers) > 100:
+        raise HTTPException(422, "Refresh between 1 and 100 tickers at a time.")
+    if any(not t.replace("-", "").replace(".", "").isalnum() for t in tickers):
+        raise HTTPException(422, "One or more ticker symbols are invalid.")
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        quotes = _download_intraday_quotes(tickers)
+        if not quotes:
+            raise RuntimeError("Yahoo Finance did not return a newer intraday quote. Existing cached prices were preserved; the latest daily close remains available.")
+        detail = f"Updated {len(quotes)} of {len(tickers)} requested symbols using the latest available 15-minute bars."
+        with engine.begin() as conn:
+            conn.execute(text("""INSERT INTO atlas_refresh_log(refresh_key,completed_at,status,detail)
+                VALUES ('manual_prices',:at,'success',:detail)
+                ON CONFLICT (refresh_key) DO UPDATE SET completed_at=excluded.completed_at,
+                status=excluded.status,detail=excluded.detail"""), {"at": now, "detail": detail})
+        return {"requested": len(tickers), "updated": len(quotes), "failed": [t for t in tickers if t not in quotes],
+                "completed_at": now, "detail": detail}
+    except Exception as exc:
+        with engine.begin() as conn:
+            conn.execute(text("""INSERT INTO atlas_refresh_log(refresh_key,completed_at,status,detail)
+                VALUES ('manual_prices',:at,'failed',:detail)
+                ON CONFLICT (refresh_key) DO UPDATE SET completed_at=excluded.completed_at,
+                status=excluded.status,detail=excluded.detail"""), {"at": now, "detail": str(exc)[:500]})
+        raise HTTPException(503, f"Price-only refresh failed: {exc}")
 
 
 def _daily_recommendation_refresh():
@@ -1494,34 +1536,6 @@ def market_data_status():
             "last_failure":last_error[0] if last_error else None,
             "worker_active":bool(_MARKET_DATA_WORKER_ACTIVE),
             "cache_storage":"DATABASE_URL (PostgreSQL on Railway recommended)"}
-
-
-@app.post("/api/market-data/refresh-prices")
-def refresh_prices(payload: dict[str, Any]):
-    """Explicitly queue a fresh daily-price download for the requested tickers."""
-    raw = payload.get("tickers") or []
-    if not isinstance(raw, list):
-        raise HTTPException(422, "Tickers must be a list.")
-    tickers = list(dict.fromkeys(str(t).strip().upper() for t in raw if str(t).strip()))
-    if not tickers:
-        raise HTTPException(422, "At least one ticker is required.")
-    if len(tickers) > 500:
-        raise HTTPException(422, "Refresh up to 500 tickers at a time.")
-    if any(not t.replace("-", "").replace(".", "").isalnum() for t in tickers):
-        raise HTTPException(422, "One or more ticker symbols are invalid.")
-    _queue_market_data(tickers, "1y", 80)
-    _start_market_data_worker()
-    with engine.connect() as conn:
-        rows = conn.execute(text(
-            "SELECT ticker,status,last_error FROM market_data_sync_queue WHERE ticker IN (" +
-            ",".join(f":t{i}" for i in range(len(tickers))) + ")"
-        ), {f"t{i}": t for i, t in enumerate(tickers)}).all()
-    states = {r[0]: {"status": r[1], "error": r[2]} for r in rows}
-    cooldown = _provider_cooldown_until()
-    return {"tickers": tickers, "states": states, "request_interval_seconds": int(_MARKET_DATA_REQUEST_INTERVAL_SECONDS),
-            "batch_size": _MARKET_DATA_BATCH_SIZE,
-            "cooldown_until": cooldown if cooldown > time.time() else None,
-            "message": "Daily history and latest available 15-minute quote refresh queued in small batches."}
 
 
 @app.get("/api/market-data/refresh-prices/status")

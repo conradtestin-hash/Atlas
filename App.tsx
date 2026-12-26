@@ -90,19 +90,11 @@ function App() {
   const requestPriceRefresh = async(tickers:string[], onProgress?:(message:string)=>void)=>{
     const symbols=[...new Set(tickers.map(t=>t.trim().toUpperCase()).filter(Boolean))];
     if(!symbols.length) return {failed:[],timedOut:false};
-    const start=await fetch(`${API}/api/market-data/refresh-prices`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({tickers:symbols})});
-    const startData=await start.json(); if(!start.ok) throw new Error(startData.detail||"Could not queue price refresh.");
-    onProgress?.(`Price refresh queued for ${symbols.length} ticker(s). Downloads run in batches of five, with 15 seconds between requests.`);
-    for(let attempt=0;attempt<80;attempt++){
-      await new Promise(resolve=>window.setTimeout(resolve,15000));
-      const status=await fetch(`${API}/api/market-data/refresh-prices/status?tickers=${encodeURIComponent(symbols.join(","))}`);
-      if(!status.ok) throw new Error("Could not check price refresh status.");
-      const state=await status.json();
-      await refreshSelected();
-      if(state.complete) return {failed:state.failed||[],timedOut:false};
-      onProgress?.(`Refreshing prices · ${state.done?.length||0}/${symbols.length} complete · ${state.pending?.length||0} remaining.`);
-    }
-    return {failed:[],timedOut:true};
+    onProgress?.(`Refreshing ${symbols.length} prices in one batched request…`);
+    const response=await fetch(`${API}/api/market-data/refresh-prices`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({tickers:symbols})});
+    const data=await response.json();
+    if(!response.ok) throw new Error(data.detail||"Price refresh failed.");
+    return {failed:data.failed||[],timedOut:false,completedAt:data.completed_at,detail:data.detail};
   };
   const refreshStrategyPrices=async()=>{
     if(priceRefreshing||!selectedStocks.length)return;
@@ -111,8 +103,8 @@ function App() {
       const recommendationTickers=[...(dashboard?.primary||[]),...(dashboard?.alternates||[]),...(dashboard?.speculative||[])].map((x:any)=>x.ticker);
       const result=await requestPriceRefresh([...new Set([...selectedStocks.map(x=>x.ticker),...recommendationTickers])],setMessage);
       await refreshSelected();
-      if(!result.timedOut)setStrategyPricesUpdatedAt(new Date().toISOString());
-      setMessage(result.timedOut?"Price refresh is still running in the background; some quotes may update shortly.":result.failed.length?`Price refresh finished with ${result.failed.length} failed ticker(s). Other available prices were updated.`:"Strategy prices refreshed using the latest available intraday quote where available, with daily close as fallback.");
+      if(!result.timedOut)setStrategyPricesUpdatedAt(result.completedAt||new Date().toISOString());
+      setMessage(result.failed.length?`Price refresh completed with ${result.failed.length} ticker(s) unavailable. Other quotes were updated.`:(result.detail||"Prices refreshed."));
       await refreshMarketDataStatus(); await refreshGlobalStatus();
     }catch(e:any){setError(e.message||"Price refresh failed.");}
     finally{setPriceRefreshing(false);}
@@ -414,7 +406,7 @@ function Recommendations({dashboard,loading,onRefresh,selected,onAdd,refreshStat
     </section>
     {fundamentalsNote&&<div className="dataInfo"><span><Database size={15}/></span><p>{fundamentalsNote}</p></div>}
     {otherWarnings.length>0&&<div className="warningBox">{otherWarnings.map((w,i)=><p key={i}><CircleAlert size={14}/>{w}</p>)}</div>}
-    <div className="dataFoot">Prices last refreshed: {refreshStatus?.prices_updated_at?localDateTime(refreshStatus.prices_updated_at):"Not recorded"} · Recommendation snapshot: {dashboard?.as_of?localDateTime(dashboard.as_of):"waiting"} · Yahoo Finance via yfinance.</div></>;
+    <div className="dataFoot">Prices last refresh attempt: {refreshStatus?.prices_updated_at?localDateTime(refreshStatus.prices_updated_at):"Not recorded"} · Latest daily bar: {refreshStatus?.latest_daily_price_date||"Not recorded"} · Recommendation snapshot: {dashboard?.as_of?localDateTime(dashboard.as_of):"waiting"} · Yahoo Finance via yfinance.</div></>;
 }
 function MyStrategy({stocks,latestRecommendations,onUpdateRecommendation,onRemove,onPurchase,onSale,onUndoPurchase,onRefreshPrices,refreshingPrices,pricesUpdatedAt}:{stocks:any[];latestRecommendations:any[];onUpdateRecommendation:(ticker:string,recommendation:any)=>Promise<void>;onRemove:(ticker:string)=>void;onPurchase:(ticker:string,shares:number,price:number)=>Promise<void>;onSale:(ticker:string,shares:number,price:number)=>Promise<void>;onUndoPurchase:(ticker:string,tradeId:number,shares:number,price:number)=>Promise<void>;onRefreshPrices:()=>void;refreshingPrices:boolean;pricesUpdatedAt:string|null}){
   const [forms,setForms]=useState<Record<string,{shares:string;price:string;open:boolean;busy:boolean;saleOpen?:boolean}>>({});
@@ -443,10 +435,15 @@ function MyStrategy({stocks,latestRecommendations,onUpdateRecommendation,onRemov
     <p className="livePerformanceFoot">Unrealized performance excludes fees, taxes, and dividends. Values use the latest quote available to Atlas and may be delayed.</p>
   </section>
   <section className="strategyAdvicePanel">
-    <div className="livePerformanceHeading"><div><div className="eyebrow">STRATEGY ACTIONS</div><h3>Buy / sell recommendations</h3><p>Share quantities are based on saved recommendation sizing and your recorded holdings. Review each trade before placing it.</p></div></div>
+    <div className="livePerformanceHeading"><div><div className="eyebrow">STRATEGY ACTIONS</div><h3>Buy / sell recommendations</h3><p>Share quantities use the latest Recommendations-tab allocation and your recorded holdings. Review each trade before placing it.</p></div></div>
     <div className="strategyAdviceList">
       {stocks.map((x:any)=>{
-        const c=x.recommendation||{}, current=Number(x.current_price||0), entry=Number(c.entry||0), stop=Number(c.stop||0), target=Number(c.target||0);
+        // Buy/sell sizing must follow the latest ranked Recommendations-tab allocation,
+        // not the historical sizing snapshot saved when this ticker was first added.
+        const saved=x.recommendation||{};
+        const latest=latestRecommendations.find((r:any)=>r.ticker===x.ticker);
+        const c=latest||saved;
+        const current=Number(x.current_price||0), entry=Number(c.entry||0), stop=Number(c.stop||0), target=Number(c.target||0);
         const owned=Math.max(0,Math.floor(Number(x.shares_owned||0)));
         const recommended=Math.max(0,Math.floor(Number(c.recommended_shares??c.shares??0)));
         const shortfall=Math.max(0,recommended-owned), excess=Math.max(0,owned-recommended);
