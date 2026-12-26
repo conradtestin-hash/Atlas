@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import {
   Activity, BarChart3, Bookmark, Check, ChevronDown, CircleAlert, LayoutDashboard,
-  Database, FlaskConical, RefreshCw, Save, ShieldCheck, SlidersHorizontal, TrendingUp, Wallet
+  Database, FlaskConical, RefreshCw, Save, ShieldCheck, SlidersHorizontal, Settings, TrendingUp, Wallet
 } from 'lucide-react';
 
 type Strategy = {
@@ -279,7 +279,7 @@ function App() {
   const applyOptimization=()=>{if(!optimization)return;setStrategy(s=>({...s,weights:optimization.weights}));setSaved(false);setMessage("Optimized scoring profile applied. Save a new strategy version to keep it.");};
   const runStrategyLab=async()=>{setLoading(true);setError("");try{const requestStrategy={...strategy,universe:tickerText.split(/[\s,;]+/).map(x=>x.trim().toUpperCase()).filter(Boolean)};setStrategy(requestStrategy);const r=await fetch(`${API}/api/strategy-lab`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy:requestStrategy})});const d=await r.json();if(!r.ok)throw new Error(d.detail||"Walk-forward validation failed.");setStrategyLab(d);await getLabHistory();}catch(e:any){setError(e.message||"Walk-forward validation failed.");}finally{setLoading(false);}};
   useEffect(()=>{load();getVersions();getLabHistory();getLearningData();refreshMarketDataStatus();refreshCash();refreshSelected();const id=window.setInterval(()=>{refreshMarketDataStatus();refreshCash();refreshSelected();},60000);return()=>window.clearInterval(id);},[]);
-  const nav=[["Recommendations","Recommendations",TrendingUp],["My Strategy","My Strategy",Bookmark],["Cash","Cash",Wallet],["Strategy","Strategy Settings",SlidersHorizontal],["Watchlist","Watchlist",Bookmark]] as const;
+  const nav=[["Recommendations","Recommendations",TrendingUp],["My Strategy","My Strategy",Bookmark],["Cash","Cash",Wallet],["Watchlist","Watchlist",Bookmark]] as const;
   const cashChartData=useMemo(()=>{const rows=(cash?.history||[]).map((x:any)=>({...x,stamp:new Date(x.date).getTime(),value:cashChartMode==="value"?Number(x.total_value):cashChartMode==="unrealized"?Number(x.unrealized_pnl??x.profit_loss):cashChartMode==="realized"?Number(x.realized_pnl??0):Number(x.total_pnl??x.profit_loss)})).filter((x:any)=>Number.isFinite(x.stamp)&&Number.isFinite(x.value));const span:Record<string,number>={"1W":7,"1M":30,"3M":90,"6M":180,"1Y":365};if(cashChartRange==="ALL"||!rows.length)return rows;const cutoff=Date.now()-span[cashChartRange]*86400000;return rows.filter((x:any)=>x.stamp>=cutoff);},[cash?.history,cashChartMode,cashChartRange]);
   const update=(key:keyof Strategy,value:any)=>{setStrategy(s=>({...s,[key]:value}));setSaved(false);};
   return <div className="shell">
@@ -291,9 +291,9 @@ function App() {
       <div className="sideBottom"><div className="statusCard"><Database size={17}/><div><b>Rules engine</b><small>No AI or Ollama required</small></div><Check size={15}/></div><small className="muted">Atlas v0.5 · No trade execution</small></div>
     </aside>
     <main className="main">
-      <header className="topbar"><div>Workspace <span>/</span> <b>{tab}</b></div><div className="topRight"><span className="statusPill"><i/> RULE-BASED ENGINE</span><button className="iconButton" onClick={load}><RefreshCw size={17}/></button></div></header>
+      <header className="topbar"><div>Workspace <span>/</span> <b>{tab}</b></div><div className="topRight"><span className="statusPill"><i/> RULE-BASED ENGINE</span><button className={`iconButton ${tab==="Strategy Settings"?"active":""}`} aria-label="Settings" title="Settings" onClick={()=>setTab("Strategy Settings")}><Settings size={18}/></button><button className="iconButton" onClick={load} aria-label="Refresh"><RefreshCw size={17}/></button></div></header>
       <div className="content">
-        <div className="pageHead"><div><div className="eyebrow">QUANTITATIVE INVESTMENT WORKSPACE</div><h1>{tab==="Recommendations"?"Stock recommendations":tab==="Strategy Settings"?"Strategy":tab}</h1><p>Transparent screening, measurable risk, and updateable strategy rules.</p></div>{tab==="Watchlist"&&<button className="primaryButton" onClick={screen} disabled={loading}><RefreshCw size={16}/>{loading?"Updating…":"Refresh recommendations"}</button>}</div>
+        <div className="pageHead"><div><div className="eyebrow">QUANTITATIVE INVESTMENT WORKSPACE</div><h1>{tab==="Recommendations"?"Stock recommendations":tab==="Strategy Settings"?"Settings":tab}</h1><p>Transparent screening, measurable risk, and updateable strategy rules.</p></div>{tab==="Watchlist"&&<button className="primaryButton" onClick={screen} disabled={loading}><RefreshCw size={16}/>{loading?"Updating…":"Refresh recommendations"}</button>}</div>
         <div className="refreshStatus"><i/>{loading?"Refreshing recommendations…":marketDataStatus?.worker_active?"Updating market prices…":marketDataStatus?.queue_pending?`${marketDataStatus.queue_pending} price updates queued`:"Recommendations refresh"} · Last successful refresh: {refreshStatus?.recommendations_updated_at?localDateTime(refreshStatus.recommendations_updated_at):"Not recorded yet"}</div>
         {error&&<div className="error"><CircleAlert size={16}/>{error}</div>}
         {tab==="Recommendations"&&<Recommendations dashboard={dashboard} loading={priceRefreshing} onRefresh={refreshStrategyPrices} selected={selectedStocks} onAdd={addToStrategy} refreshStatus={refreshStatus}/>}
