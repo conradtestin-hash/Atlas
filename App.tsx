@@ -300,7 +300,7 @@ function App() {
         <div className="pageHead"><div><div className="eyebrow">QUANTITATIVE INVESTMENT WORKSPACE</div><h1>{tab==="Recommendations"?"Stock recommendations":tab==="Strategy Settings"?"Strategy":tab}</h1><p>Transparent screening, measurable risk, and updateable strategy rules.</p></div>{tab==="Watchlist"&&<button className="primaryButton" onClick={screen} disabled={loading}><RefreshCw size={16}/>{loading?"Updating…":"Refresh recommendations"}</button>}</div>
         <div className="refreshStatus"><i/>{loading?"Refreshing recommendations…":marketDataStatus?.worker_active?"Updating market prices…":marketDataStatus?.queue_pending?`${marketDataStatus.queue_pending} price updates queued`:"Recommendations refresh"} · Last successful refresh: {refreshStatus?.recommendations_updated_at?localDateTime(refreshStatus.recommendations_updated_at):"Not recorded yet"}</div>
         {error&&<div className="error"><CircleAlert size={16}/>{error}</div>}
-        {tab==="Recommendations"&&<Recommendations dashboard={dashboard} loading={priceRefreshing} onRefresh={refreshStrategyPrices} selected={selectedStocks} onAdd={addToStrategy}/>}
+        {tab==="Recommendations"&&<Recommendations dashboard={dashboard} loading={priceRefreshing} onRefresh={refreshStrategyPrices} selected={selectedStocks} onAdd={addToStrategy} refreshStatus={refreshStatus}/>}
         {tab==="My Strategy"&&<MyStrategy stocks={selectedStocks} latestRecommendations={[...(dashboard?.primary||[]),...(dashboard?.alternates||[]),...(dashboard?.speculative||[])]} onUpdateRecommendation={updateSavedRecommendation} onRemove={removeFromStrategy} onPurchase={recordPurchase} onSale={recordSale} onUndoPurchase={undoPurchase} onRefreshPrices={refreshStrategyPrices} refreshingPrices={priceRefreshing} pricesUpdatedAt={strategyPricesUpdatedAt}/> }
         {tab==="Cash"&&<section className="panel settings"><div className="sectionTitle"><div><div className="eyebrow">STRATEGY CAPITAL</div><h2>Cash management</h2><p>Opening balance is $10,000. Deposits, withdrawals and reserve movements are recorded in a persistent ledger.</p></div><Wallet size={19}/></div>
           <div className="metricsGrid"><Metric label="TOTAL STRATEGY CASH" value={money(cash?.total_cash??10000)}/><Metric label="AVAILABLE TO INVEST" value={money(cash?.available_cash??10000)}/><Metric label="RESERVED CASH" value={money(cash?.reserved_cash??0)}/><Metric label="LAST CASH UPDATE" value={cash?.updated_at?new Date(cash.updated_at).toLocaleDateString():"Opening balance"}/></div>
@@ -400,7 +400,7 @@ function ScoreTooltip({score,ticker,factors,summary,reasons}:{score:number;ticke
     </div>}
   </span>;
 }
-function Recommendations({dashboard,loading,onRefresh,selected,onAdd}:{dashboard:Dashboard|null;loading:boolean;onRefresh:()=>void;selected:any[];onAdd:(c:Candidate)=>void}){
+function Recommendations({dashboard,loading,onRefresh,selected,onAdd,refreshStatus}:{dashboard:Dashboard|null;loading:boolean;onRefresh:()=>void;selected:any[];onAdd:(c:Candidate)=>void;refreshStatus:any}){
   const list=[...(dashboard?.primary||[]),...(dashboard?.alternates||[]),...(dashboard?.speculative||[])];
   const chosen=new Set(selected.map(x=>x.ticker));
   const filterNote=dashboard?.warnings?.find(w=>w.startsWith("Candidate filtering:"));
