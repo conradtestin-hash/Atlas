@@ -216,8 +216,15 @@ def init_db():
         conn.execute(text("""CREATE TABLE IF NOT EXISTS strategy_position_trades (
             id INTEGER PRIMARY KEY, ticker TEXT NOT NULL, shares REAL NOT NULL,
             price REAL NOT NULL, total_cost REAL NOT NULL, created_at TEXT NOT NULL,
-            action TEXT NOT NULL DEFAULT 'purchase'
+            action TEXT NOT NULL DEFAULT 'purchase',
+            entry REAL, stop REAL, target REAL, score REAL
         )"""))
+        # Add purchase-time recommendation snapshots to existing databases.
+        for column, sql_type in (("entry", "REAL"), ("stop", "REAL"), ("target", "REAL"), ("score", "REAL")):
+            try:
+                conn.execute(text(f"ALTER TABLE strategy_position_trades ADD COLUMN {column} {sql_type}"))
+            except Exception:
+                pass
         cash_count = conn.execute(text("SELECT COUNT(*) FROM strategy_cash_state WHERE id=1")).scalar() or 0
         if not cash_count:
             now = datetime.now(timezone.utc).isoformat()
@@ -1075,14 +1082,27 @@ def run_screen(strategy: dict, force_refresh: bool = False):
     # oversized concentration into the highest-ranked name.
     per_name_cap = strategy["capital"] * 0.20
     available = max(0.0, float(strategy.get("available_cash", strategy["capital"])))
+    # Existing holdings count toward the target position and concentration cap.
+    # Only the incremental shares consume available cash during this screen.
+    with engine.connect() as conn:
+        existing_positions = {str(row[0]).upper(): float(row[1] or 0) for row in
+            conn.execute(text("SELECT ticker,shares FROM strategy_positions")).all()}
     for c in selected:
         risk_per_share = max(c["entry"] - c["stop"], 0.01)
-        shares = min(int(per_position / risk_per_share), int(per_name_cap / c["entry"]), int(available / c["entry"]))
-        c["shares"] = max(0, shares)
+        owned = max(0, int(existing_positions.get(str(c["ticker"]).upper(), 0)))
+        risk_total_shares = int(per_position / risk_per_share)
+        cap_total_shares = int(per_name_cap / c["entry"])
+        target_total_shares = min(risk_total_shares, cap_total_shares)
+        additional_cash_shares = int(available / c["entry"])
+        additional_shares = min(max(0, target_total_shares - owned), additional_cash_shares)
+        total_target_shares = owned + additional_shares
+        c["shares"] = max(0, total_target_shares)
         c["allocation"] = round(c["shares"] * c["entry"], 2)
         c["planned_loss"] = round(c["shares"] * risk_per_share, 2)
         c["recommended_shares"] = c["shares"]
         c["position_cost"] = c["allocation"]
+        c["owned_shares"] = owned
+        c["additional_shares"] = additional_shares
         if c["shares"] > 0:
             limits = []
             risk_shares = int(per_position / risk_per_share)
@@ -1098,10 +1118,10 @@ def run_screen(strategy: dict, force_refresh: bool = False):
             reasons = []
             if int(per_position / risk_per_share) < 1: reasons.append(f"one share would exceed the per-position stop-risk budget (${per_position:,.2f}; estimated one-share risk ${risk_per_share:,.2f})")
             if int(per_name_cap / c["entry"]) < 1: reasons.append(f"one share exceeds the 20% single-stock cap (${per_name_cap:,.2f})")
-            if int(available / c["entry"]) < 1: reasons.append(f"remaining strategy cash (${available:,.2f}) cannot fund one share")
+            if owned < target_total_shares and int(available / c["entry"]) < 1: reasons.append(f"remaining strategy cash (${available:,.2f}) cannot fund one additional share")
             c["share_rationale"] = "No allocation: " + ("; ".join(reasons) if reasons else "the combined portfolio constraints leave no whole-share position") + "."
         c["category"] = "Recommended"
-        available -= c["allocation"]
+        available -= round(additional_shares * c["entry"], 2)
     for c in alternates:
         c["category"] = "Alternate"
         risk_per_share = max(c["entry"] - c["stop"], 0.01)
@@ -1638,10 +1658,10 @@ def get_strategy_stocks():
             price_date=intraday[1] if use_intraday else (quote[1] if quote else rec.get("data_as_of"))
             price_source="15m" if use_intraday else "daily"
             pos=conn.execute(text("SELECT shares,average_cost,first_purchase_at FROM strategy_positions WHERE ticker=:t"),{"t":r[0]}).first()
-            trades=conn.execute(text("""SELECT id,shares,price,total_cost,created_at,action
+            trades=conn.execute(text("""SELECT id,shares,price,total_cost,created_at,action,entry,stop,target,score
                 FROM strategy_position_trades WHERE ticker=:t ORDER BY id ASC"""),{"t":r[0]}).all()
             trade_items=[{"id":int(t[0]),"shares":float(t[1]),"price":float(t[2]),
-                          "total":float(t[3]),"created_at":t[4],"action":t[5]} for t in trades]
+                          "total":float(t[3]),"created_at":t[4],"action":t[5],"entry":t[6],"stop":t[7],"target":t[8],"score":t[9]} for t in trades]
             shares=float(pos[0]) if pos else 0.0
             avg=float(pos[1]) if pos else None
             market_value=shares*float(latest_price) if shares and latest_price else 0.0
