@@ -14,7 +14,7 @@ const rootAssets = [
 function copyRootPwaAssets() {
   return {
     name: 'copy-root-pwa-assets',
-    apply: 'build',
+    apply: 'build' as const,
     closeBundle() {
       const outputDir = resolve(process.cwd(), 'dist');
       mkdirSync(outputDir, { recursive: true });
