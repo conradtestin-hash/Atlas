@@ -157,3 +157,17 @@ The Backtesting results now include descriptive diagnostics for the selected run
 - Chronological 70% development / 30% holdout performance using unchanged settings. This is a holdout report, not an optimizer or proof of predictive edge.
 
 The diagnostics use the same cached daily Yahoo Finance history as the portfolio simulation. They do not correct for survivorship bias, unavailable point-in-time fundamentals, dividends, slippage, taxes, or commissions. No strategy settings are automatically changed.
+
+
+## Atlas Model V2
+
+The historical backtest now uses a price-only V2 scoring model:
+- 20-day and 60-day momentum blend
+- Relative strength versus the selected benchmark
+- Trend quality from price versus 50-day and 50-day versus 200-day averages
+- Volatility and liquidity ranks
+- Relative-volume confirmation
+
+Market regime is derived from the benchmark's 50-day and 200-day moving averages using prior-day data. The default backtest enables the regime filter and adaptive sizing: bearish regimes suppress new candidate entries and neutral regimes reduce position sizing. These are research settings, not guarantees of outperformance.
+
+Historical fundamentals are not included because the available Yahoo Finance price feed does not provide reliable point-in-time fundamentals. The backtest requires at least 200 trading sessions for V2 indicators. Validate results on an untouched period before using any settings.
