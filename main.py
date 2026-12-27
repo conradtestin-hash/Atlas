@@ -2420,6 +2420,13 @@ def backtest(payload:dict[str,Any]):
     if benchmark not in {"SPY","QQQ","NONE"}:
         raise HTTPException(422,"Benchmark must be SPY, QQQ, or none.")
     capital=float(payload.get("starting_capital",5000))
+    stop_atr=float(payload.get("stop_atr",1.5))
+    target_r=float(payload.get("target_r",2.0))
+    rebalance_days=int(payload.get("rebalance_days",5))
+    min_score_override=float(payload.get("min_score",strategy["min_score"]))
+    min_hold_days=int(payload.get("min_hold_days",0))
+    if not (0.5<=stop_atr<=5 and 0.5<=target_r<=5 and 1<=rebalance_days<=30 and 0<=min_hold_days<=60):
+        raise HTTPException(422,"Experiment parameters are outside supported ranges.")
     if not math.isfinite(capital) or capital<100 or capital>100000000:
         raise HTTPException(422,"Starting capital must be between $100 and $100,000,000.")
     tickers=strategy["universe"][:100]
@@ -2505,19 +2512,19 @@ def backtest(payload:dict[str,Any]):
                 closed.append(pnl); trade_log.append({"date":str(day.date()),"ticker":ticker,"action":"SELL","shares":pos["shares"],"price":round(exit_px,4),"reason":reason,"realized_pnl":round(pnl,2),"entry_price":round(pos["entry"],4),"return_pct":round((exit_px/pos["entry"]-1)*100,2),"holding_days":i-pos["entry_i"]})
                 del positions[ticker]
         # Rebalance each fifth trading session using yesterday's completed data.
-        if i%5==0:
+        if i%rebalance_days==0:
             signal_scores=score.loc[prev].dropna().sort_values(ascending=False)
             candidates=[]
             for ticker,val in signal_scores.items():
                 px=float(close.loc[prev,ticker])
                 av=float(avgvol.loc[prev,ticker]) if pd.notna(avgvol.loc[prev,ticker]) else 0
                 atr=float(atr_pct.loc[prev,ticker]) if pd.notna(atr_pct.loc[prev,ticker]) else 999
-                if px>=strategy["min_price"] and av>=strategy["min_avg_volume"] and atr<=strategy["max_atr_pct"] and val>=strategy["min_score"]:
+                if px>=strategy["min_price"] and av>=strategy["min_avg_volume"] and atr<=strategy["max_atr_pct"] and val>=min_score_override:
                     candidates.append((ticker,float(val)))
             chosen=[t for t,_ in candidates[:max_positions]]
             # Exit names no longer selected only when horizon/stop/target has not already exited.
             for ticker,pos in list(positions.items()):
-                if ticker not in chosen:
+                if ticker not in chosen and (i-pos["entry_i"])>=min_hold_days:
                     px=float(close.loc[day,ticker]); cash+=pos["shares"]*px
                     pnl=pos["shares"]*(px-pos["entry"]); closed.append(pnl)
                     trade_log.append({"date":str(day.date()),"ticker":ticker,"action":"SELL","shares":pos["shares"],"price":round(px,4),"reason":"REBALANCE","realized_pnl":round(pnl,2),"entry_price":round(pos["entry"],4),"return_pct":round((px/pos["entry"]-1)*100,2),"holding_days":i-pos["entry_i"]})
@@ -2527,7 +2534,7 @@ def backtest(payload:dict[str,Any]):
                 px=float(close.loc[day,ticker])
                 atr=float((high[ticker]-low[ticker]).rolling(14).mean().iloc[i-1])
                 if not math.isfinite(atr) or atr<=0: continue
-                stop=max(0.01,px-1.5*atr); target=px+2*(px-stop)
+                stop=max(0.01,px-stop_atr*atr); target=px+target_r*(px-stop)
                 risk_per_share=px-stop
                 shares=min(int(per_position_risk/risk_per_share),int(cap_per_name/px),int(cash/px))
                 if shares<1: continue
@@ -2597,9 +2604,50 @@ def backtest(payload:dict[str,Any]):
         "cash":round(float(cash),2),"holdings_value":round(float(sum(x["shares"]*float(close.loc[last_day,t]) for t,x in positions.items())),2),
         "benchmark_result":benchmark_result,"equity_curve":curve,"trade_log":trade_log[-500:],"open_positions":open_positions,
         "diagnostics":{"by_ticker":by_ticker,"by_exit_reason":by_exit_reason,"stop_review":stop_diagnostics,"rebalance":{"rebalance_exits":rebalance_count,"all_closed_trades":len(sell_trades),"rebalance_share_pct":round(rebalance_count/len(sell_trades)*100,1) if sell_trades else None},"out_of_sample":out_of_sample},
-        "settings_used":{"primary_count":max_positions,"max_loss_pct":strategy["max_loss_pct"],"single_stock_cap_pct":20,"horizon_days":horizon,"weights":weights,"universe_size":len(tickers)},
+        "settings_used":{"primary_count":max_positions,"max_loss_pct":strategy["max_loss_pct"],"single_stock_cap_pct":20,"horizon_days":horizon,"stop_atr":stop_atr,"target_r":target_r,"rebalance_days":rebalance_days,"min_score":min_score_override,"min_hold_days":min_hold_days,"weights":weights,"universe_size":len(tickers)},
         "warnings":warnings+["Historical signals use price-only factor proxies. Quality and valuation cannot be reconstructed point-in-time from the available feed.","Daily OHLC simulation uses conservative stop-first handling when stop and target are both touched in one session.","No commissions, slippage, taxes, or dividend cash flows are included. Historical price adjustment behavior depends on the cached Yahoo Finance series."],
         "data_status":"cached_daily_history","as_of":datetime.now(timezone.utc).isoformat()}
+
+
+@app.post("/api/backtest/experiment")
+def backtest_experiment(payload:dict[str,Any]):
+    """Run a controlled grid of backtests over the same period and universe."""
+    base=dict(payload)
+    try:
+        strategy=StrategyPayload(**base.get("strategy",{})).model_dump()
+    except Exception as e:
+        raise HTTPException(422,str(e))
+    period=str(base.get("period","2y")).lower()
+    if period not in {"1y","2y","3y","5y"}: raise HTTPException(422,"Period must be 1y, 2y, 3y, or 5y.")
+    stops=base.get("stop_atr_values",[1.5,2.0,2.5])
+    targets=base.get("target_r_values",[1.5,2.0])
+    rebalances=base.get("rebalance_days_values",[5,10])
+    scores=base.get("min_score_values",[strategy["min_score"]])
+    holds=base.get("min_hold_days_values",[0])
+    combos=[(float(st),float(tg),int(rb),float(sc),int(mh)) for st in stops for tg in targets for rb in rebalances for sc in scores for mh in holds]
+    if not combos or len(combos)>36: raise HTTPException(422,"Choose between 1 and 36 experiment combinations.")
+    results=[]
+    for n,(st,tg,rb,sc,mh) in enumerate(combos,1):
+        run_payload={**base,"strategy":strategy,"stop_atr":st,"target_r":tg,"rebalance_days":rb,"min_score":sc,"min_hold_days":mh}
+        try:
+            r=backtest(run_payload)
+            results.append({"experiment":n,"settings":{"stop_atr":st,"target_r":tg,"rebalance_days":rb,"min_score":sc,"min_hold_days":mh},
+                "total_return_pct":r["total_return_pct"],"annualized_return_pct":r["annualized_return_pct"],
+                "max_drawdown_pct":r["max_drawdown_pct"],"profit_factor":r["profit_factor"],
+                "win_rate_pct":r["win_rate_pct"],"closed_trades":r["closed_trades"],
+                "ending_value":r["ending_value"],"sharpe":r["sharpe"],
+                "benchmark_return_pct":(r.get("benchmark_result") or {}).get("buy_hold_return_pct"),
+                "realized_pnl":r["realized_pnl"],"unrealized_pnl":r["unrealized_pnl"]})
+        except HTTPException as e:
+            results.append({"experiment":n,"settings":{"stop_atr":st,"target_r":tg,"rebalance_days":rb,"min_score":sc,"min_hold_days":mh},"error":str(e.detail)})
+    valid=[x for x in results if "error" not in x]
+    ranked=sorted(valid,key=lambda x:(x["total_return_pct"],x["profit_factor"] if isinstance(x["profit_factor"],(int,float)) else 0),reverse=True)
+    return {"period":period,"starting_capital":float(base.get("starting_capital",5000)),
+        "benchmark":str(base.get("benchmark","SPY")).upper(),"experiment_count":len(results),
+        "valid_count":len(valid),"results":results,"ranked_experiments":[x["experiment"] for x in ranked],
+        "best_return":ranked[0] if ranked else None,
+        "baseline":next((x for x in valid if x["settings"]["stop_atr"]==1.5 and x["settings"]["target_r"]==2.0 and x["settings"]["rebalance_days"]==5 and x["settings"]["min_hold_days"]==0),None),
+        "methodology":"All combinations use the same period, starting capital, benchmark, strategy universe and scoring rules. Only listed parameters change. Results are historical comparisons, not a guarantee of future performance. Ranking is descriptive and should be confirmed on an untouched holdout period."}
 
 if os.path.isdir("dist"):
     from fastapi.staticfiles import StaticFiles
