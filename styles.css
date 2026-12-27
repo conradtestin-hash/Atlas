@@ -1573,3 +1573,34 @@ body {
   .main { min-width: 0; }
   .content { width: 100%; box-sizing: border-box; }
 }
+
+/* Keep the workspace header visible at the top in Safari and installed iOS PWA. */
+@media (max-width: 600px) {
+  .topbar {
+    position: fixed !important;
+    top: env(safe-area-inset-top, 0px) !important;
+    left: 0 !important;
+    right: 0 !important;
+    z-index: 100 !important;
+    display: flex !important;
+    box-sizing: border-box !important;
+    width: 100% !important;
+    height: 54px !important;
+    min-height: 54px !important;
+    padding: 0 13px !important;
+    margin: 0 !important;
+    background: #090e15 !important;
+    border-bottom: 1px solid #1a2632 !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    transform: none !important;
+    opacity: 1 !important;
+    visibility: visible !important;
+  }
+  .main {
+    padding-top: calc(54px + env(safe-area-inset-top, 0px)) !important;
+  }
+  .content {
+    padding-top: 18px !important;
+  }
+}
