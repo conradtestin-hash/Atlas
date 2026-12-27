@@ -2502,9 +2502,11 @@ def backtest(payload:dict[str,Any]):
                  "risk":(-vol.loc[idx]).rank(pct=True)*100,
                  "liquidity":np.log1p(avgvol.loc[idx].clip(lower=0)).rank(pct=True)*100,
                  "volume_confirmation":vol_ratio.loc[idx].rank(pct=True)*100}
-            score.loc[idx]=(0.25*raw["momentum"]+0.25*raw["relative_strength"]+
-                            0.20*raw["trend_quality"]+0.10*raw["risk"]+
-                            0.10*raw["liquidity"]+0.10*raw["volume_confirmation"])
+            v2_weights=payload.get("v2_weights") or {"momentum":25,"relative_strength":25,"trend_quality":20,"risk":10,"liquidity":10,"volume_confirmation":10}
+            usable={k:max(0.0,float(v2_weights.get(k,0))) for k in raw}
+            total_weight=sum(usable.values())
+            if total_weight<=0: raise HTTPException(422,"V2 scoring weights must sum to a positive value.")
+            score.loc[idx]=sum(raw[k]*(usable[k]/total_weight) for k in raw)
     # Benchmark regime uses only prior-day values at each rebalance.
     regime_filter=bool(payload.get("regime_filter",False))
     adaptive_sizing=bool(payload.get("adaptive_sizing",False))
@@ -2687,7 +2689,7 @@ def backtest_rolling_study(payload:dict[str,Any]):
     def session_on_or_before(day):
         return next((d for d in reversed(common) if pd.Timestamp(d).normalize()<=pd.Timestamp(day).normalize()),None)
     rolling=[]
-    for offset in range(22,-1,-1):
+    for offset in range(23,0,-1):
         st=last-pd.DateOffset(months=offset+1)
         en=st+pd.DateOffset(months=2)-pd.Timedelta(days=1)
         a=session_on_or_after(st); b=session_on_or_before(min(en,last))
@@ -2756,6 +2758,90 @@ def backtest_rolling_study(payload:dict[str,Any]):
             "Each window is independently initialized with the same starting capital; positions are not carried between windows.",
             "Signals use price-only factors and cached Yahoo Finance history; no commissions, slippage, taxes, or dividend cash flows are included.",
             "This is a retrospective comparison, not a live forecast or guarantee of future outperformance."]}
+
+
+@app.post("/api/backtest/weight-sweep")
+def backtest_weight_sweep(payload:dict[str,Any]):
+    """Compare a predeclared set of V2 price-factor weights on identical 60-calendar-day windows.
+    The first 70% of chronological windows selects weights; the final 30% is untouched holdout.
+    """
+    import pandas as pd
+    base=dict(payload)
+    try: strategy=StrategyPayload(**base.get("strategy",{})).model_dump()
+    except Exception as e: raise HTTPException(422,str(e))
+    capital=float(base.get("starting_capital",5000)); benchmark=str(base.get("benchmark","SPY")).upper()
+    syms=list(dict.fromkeys(strategy["universe"][:100]+[benchmark]))
+    histories,status=fetch_market_histories(syms,period="3y",min_observations=220)
+    valid=[t for t in strategy["universe"][:100] if t in histories and histories[t] is not None and len(histories[t])>=220]
+    if len(valid)<2 or benchmark not in histories: raise HTTPException(502,"Insufficient common historical price data. Refresh market history and retry.")
+    common=sorted(set.intersection(*[set(histories[t].index) for t in valid]+[set(histories[benchmark].index)]))
+    if len(common)<500: raise HTTPException(502,"At least two years plus indicator warm-up are required for weight testing.")
+    last=pd.Timestamp(common[-1]).normalize()
+    def on_or_after(day): return next((d for d in common if pd.Timestamp(d).normalize()>=pd.Timestamp(day).normalize()),None)
+    def on_or_before(day): return next((d for d in reversed(common) if pd.Timestamp(d).normalize()<=pd.Timestamp(day).normalize()),None)
+    windows=[]
+    # 23 monthly-start windows, all exactly two calendar months by construction.
+    for offset in range(23,0,-1):
+        st=last-pd.DateOffset(months=offset+1); en=st+pd.DateOffset(months=2)-pd.Timedelta(days=1)
+        a=on_or_after(st); b=on_or_before(min(en,last))
+        if a is not None and b is not None and a<b and (pd.Timestamp(b).normalize()-pd.Timestamp(a).normalize()).days>=50:
+            windows.append({"window_id":f"W{len(windows)+1:02d}","start":str(pd.Timestamp(a).date()),"end":str(pd.Timestamp(b).date())})
+    if len(windows)<12: raise HTTPException(502,"Not enough complete two-month windows to run a reliable weight sweep.")
+    # Deliberately small, predeclared, interpretable search grid; avoid an enormous in-sample fishing expedition.
+    profiles=[
+      {"momentum":35,"relative_strength":25,"trend_quality":15,"risk":10,"liquidity":10,"volume_confirmation":5},
+      {"momentum":25,"relative_strength":35,"trend_quality":15,"risk":10,"liquidity":10,"volume_confirmation":5},
+      {"momentum":20,"relative_strength":20,"trend_quality":30,"risk":10,"liquidity":10,"volume_confirmation":10},
+      {"momentum":30,"relative_strength":25,"trend_quality":20,"risk":15,"liquidity":5,"volume_confirmation":5},
+      {"momentum":25,"relative_strength":25,"trend_quality":20,"risk":20,"liquidity":5,"volume_confirmation":5},
+      {"momentum":25,"relative_strength":25,"trend_quality":15,"risk":10,"liquidity":15,"volume_confirmation":10},
+      {"momentum":20,"relative_strength":25,"trend_quality":20,"risk":15,"liquidity":10,"volume_confirmation":10},
+      {"momentum":40,"relative_strength":20,"trend_quality":15,"risk":10,"liquidity":10,"volume_confirmation":5},
+      {"momentum":20,"relative_strength":40,"trend_quality":15,"risk":10,"liquidity":10,"volume_confirmation":5},
+      {"momentum":20,"relative_strength":20,"trend_quality":20,"risk":20,"liquidity":10,"volume_confirmation":10},
+      {"momentum":30,"relative_strength":20,"trend_quality":20,"risk":10,"liquidity":10,"volume_confirmation":10},
+      {"momentum":25,"relative_strength":25,"trend_quality":25,"risk":10,"liquidity":5,"volume_confirmation":10},
+      {"momentum":25,"relative_strength":25,"trend_quality":20,"risk":10,"liquidity":10,"volume_confirmation":10}
+    ]
+    split=max(1,min(len(windows)-1,int(len(windows)*0.70)))
+    rows=[]
+    for pi,weights in enumerate(profiles,1):
+        for wi,w in enumerate(windows):
+            run={**base,"strategy":strategy,"period":"3y","benchmark":benchmark,"starting_capital":capital,
+                 "simulation_start":w["start"],"simulation_end":w["end"],"scoring_model":"v2","v2_weights":weights,
+                 "regime_filter":False,"adaptive_sizing":False,"stop_atr":float(base.get("stop_atr",2.0)),
+                 "target_r":float(base.get("target_r",1.5)),"rebalance_days":int(base.get("rebalance_days",5)),
+                 "min_hold_days":int(base.get("min_hold_days",0))}
+            try:
+                r=backtest(run); spy=(r.get("benchmark_result") or {}).get("buy_hold_return_pct")
+                rows.append({**w,"profile_id":pi,"weights":weights,"split":"train" if wi<split else "holdout",
+                  "return_pct":r["total_return_pct"],"spy_return_pct":spy,
+                  "excess_pp":round(r["total_return_pct"]-(spy or 0),2),"max_drawdown_pct":r["max_drawdown_pct"],
+                  "sharpe":r.get("sharpe"),"trades":r.get("closed_trades",0)})
+            except HTTPException as e:
+                rows.append({**w,"profile_id":pi,"weights":weights,"split":"train" if wi<split else "holdout","error":str(e.detail)})
+    summaries=[]
+    for pi,weights in enumerate(profiles,1):
+        def stats(split_name):
+            rr=[x for x in rows if x["profile_id"]==pi and x["split"]==split_name and "error" not in x]
+            if not rr:return {"valid":0,"avg_excess_pp":None,"median_excess_pp":None,"beat_spy":0,"win_rate_pct":None,"worst_excess_pp":None,"avg_drawdown_pct":None}
+            ex=[x["excess_pp"] for x in rr]
+            return {"valid":len(rr),"avg_excess_pp":round(sum(ex)/len(ex),2),"median_excess_pp":round(float(pd.Series(ex).median()),2),
+              "beat_spy":sum(v>0 for v in ex),"win_rate_pct":round(sum(v>0 for v in ex)/len(ex)*100,1),
+              "worst_excess_pp":round(min(ex),2),"avg_drawdown_pct":round(sum(x["max_drawdown_pct"] for x in rr)/len(rr),2)}
+        tr=stats("train"); ho=stats("holdout")
+        # Selection objective rewards average excess and consistency, penalizes severe negative windows and drawdown.
+        objective=(-999 if tr["valid"]<max(4,split-2) else (tr["avg_excess_pp"] or -999)+0.025*((tr["win_rate_pct"] or 0)-50)+0.08*(tr["worst_excess_pp"] or 0))
+        summaries.append({"profile_id":pi,"weights":weights,"train":tr,"holdout":ho,"selection_score":round(objective,3)})
+    ranked=sorted(summaries,key=lambda x:x["selection_score"],reverse=True)
+    best=ranked[0] if ranked else None
+    return {"study":"two_month_weight_sweep","data_start":str(pd.Timestamp(common[0]).date()),"data_end":str(last.date()),
+      "window_count":len(windows),"train_windows":split,"holdout_windows":len(windows)-split,"profiles_tested":len(profiles),
+      "simulation_count":len(rows),"best_training_profile":best,"rankings":ranked,"results":rows,
+      "warnings":list(status.get("warnings",[]))+["Weights were selected using only the earlier 70% of chronological two-month windows; the later 30% is a holdout and must not be used to tune the selected profile.",
+      "Windows overlap by design; win rates are descriptive and not independent observations.",
+      "V2 factors are price-derived proxies: trend quality, relative strength, momentum, volatility risk, liquidity and volume confirmation. No point-in-time fundamentals, commissions, slippage or taxes are modeled.",
+      "No weighting can be guaranteed to beat SPY consistently; a strong holdout result is evidence to investigate, not a forecast."]}
 
 
 @app.post("/api/backtest/experiment")

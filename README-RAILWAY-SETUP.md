@@ -182,3 +182,9 @@ The Strategy Experimenter now compares four variants on the same historical date
 - `v2_regime_adaptive`: V2 plus the bearish-market entry filter and reduced position sizing in neutral regimes.
 
 The result screen provides separate highest-return, lowest-drawdown, and highest-Sharpe rankings, plus average performance by model variant and excess return versus SPY. This is an in-sample comparison. Use a separate holdout period before selecting a model. Historical fundamentals are not included because the available data feed does not provide reliable point-in-time fundamentals.
+
+## Two-month factor weight sweep (latest build)
+
+The Backtesting page includes a **Factor Weight Sweep**. It tests 13 predeclared V2 price-factor weighting profiles across complete rolling two-calendar-month windows, with $5,000 starting capital and SPY as the benchmark. Profiles are ranked using only the earliest 70% of chronological windows; the latest 30% is held out and reported separately. The endpoint is `POST /api/backtest/weight-sweep`.
+
+The six V2 price-derived factors are momentum, relative strength, trend quality, volatility risk, liquidity, and volume confirmation. They are not historical accounting-fundamental measures. The sweep is an exploratory robustness test, not a guarantee of beating SPY. Rolling windows overlap, and Yahoo Finance history, execution assumptions, missing historical universe membership, trading costs, slippage and taxes remain limitations.
