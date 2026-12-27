@@ -62,6 +62,9 @@ function App() {
   const [saved,setSaved] = useState(false);
   const [versions,setVersions] = useState<any[]>([]);
   const [backtest,setBacktest] = useState<any>(null);
+  const [backtestPeriod,setBacktestPeriod] = useState("2y");
+  const [backtestCapital,setBacktestCapital] = useState("5000");
+  const [backtestBenchmark,setBacktestBenchmark] = useState("SPY");
   const [strategyLab,setStrategyLab] = useState<StrategyLabResult|null>(null);
   const [optimization,setOptimization] = useState<OptimizationResult|null>(null);
   const [labHistory,setLabHistory] = useState<LabHistory[]>([]);
@@ -272,7 +275,7 @@ function App() {
     } catch(e:any){setError(e.message||"Save failed.");}
   };
   const getVersions=async()=>{try{const r=await fetch(`${API}/api/strategies`);const d=await r.json();setVersions(d.versions||[]);}catch{}};
-  const runBacktest=async()=>{setLoading(true);setError("");try{const r=await fetch(`${API}/api/backtest`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy})});const d=await r.json();if(!r.ok)throw new Error(d.detail||"Backtest failed.");setBacktest(d);}catch(e:any){setError(e.message||"Backtest failed.");}finally{setLoading(false);}};
+  const runBacktest=async()=>{setLoading(true);setError("");try{const r=await fetch(`${API}/api/backtest`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy,period:backtestPeriod,starting_capital:Number(backtestCapital),benchmark:backtestBenchmark,include_costs:false})});const d=await r.json();if(!r.ok)throw new Error(d.detail||"Backtest failed.");setBacktest(d);}catch(e:any){setError(e.message||"Backtest failed.");}finally{setLoading(false);}};
   const getLabHistory=async()=>{try{const r=await fetch(`${API}/api/strategy-lab/history`);const d=await r.json();setLabHistory(d.history||[]);}catch{}};
   const getLearningData=async()=>{try{const r=await fetch(`${API}/api/learning/analytics`);if(r.ok)setLearningData(await r.json());}catch{}};
   const optimizeStrategy=async()=>{setLoading(true);setError("");try{const requestStrategy={...strategy,universe:tickerText.split(/[\s,;]+/).map(x=>x.trim().toUpperCase()).filter(Boolean)};const r=await fetch(`${API}/api/strategy/optimize`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy:requestStrategy})});const d=await r.json();if(!r.ok)throw new Error(d.detail||"Strategy optimization failed.");setOptimization(d);}catch(e:any){setError(e.message||"Strategy optimization failed.");}finally{setLoading(false);}};
@@ -308,7 +311,7 @@ function App() {
           <div className="subsection"><h3>Cash activity</h3>{cash?.transactions?.length?cash.transactions.map((t:any)=><div className="versionRow" key={t.id}><span><b>{t.action.replaceAll("_"," ").replace(/^./, (x:string)=>x.toUpperCase())} · {money(t.amount)}</b><small>{new Date(t.created_at).toLocaleString()} {t.note?`· ${t.note}`:""}</small></span><span><b>{money(t.total_after-t.reserved_after)} available</b><small>{money(t.reserved_after)} reserved</small></span></div>):<p className="muted">Loading cash history…</p>}</div>
           <div className="riskNote"><ShieldCheck size={16}/>Cash movements are separate from stock purchases. Available cash will be reduced by purchases when trade tracking is enabled; reserves cannot be allocated to recommendations.</div>
         </section>}
-        {tab==="Strategy Settings"&&<div className="strategySubnav">{(["Settings","Learning"] as const).map(section=><button key={section} className={strategySection===section?"active":""} onClick={()=>setStrategySection(section)}>{section}</button>)}</div>}
+        {tab==="Strategy Settings"&&<div className="strategySubnav">{(["Settings","Backtesting","Learning"] as const).map(section=><button key={section} className={strategySection===section?"active":""} onClick={()=>setStrategySection(section)}>{section}</button>)}</div>}
         {tab==="Strategy Settings"&&strategySection==="Settings"&&<section className="panel settings">
           <div className="sectionTitle"><div><div className="eyebrow">YOUR INVESTMENT RULES</div><h2>Strategy settings</h2><p>Just three settings. Atlas automatically optimizes the scoring model and applies it when data supports it.</p></div></div>
           <div className="settingsGrid">
@@ -318,6 +321,18 @@ function App() {
           </div>
           <div className="riskNote"><ShieldCheck size={16}/>Optimization is automatic. Your investment window, planned loss and target return guide recommendations and position sizing. Changes apply to new recommendations; existing positions are never silently changed.</div>
           <div className="settingsActions"><button className="primaryButton" onClick={async()=>{setLoading(true);try{const universe=tickerText.split(/[\s,;]+/).map(x=>x.trim().toUpperCase()).filter(Boolean);let next={...strategy,universe};const opt=await fetch(`${API}/api/strategy/optimize`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy:next})});if(opt.ok){const result=await opt.json();if(result.weights && result.holdout_improved && (result.holdout_periods||0)>=2){next={...next,weights:result.weights};setOptimization(result);}}const r=await fetch(`${API}/api/strategies`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(next)});if(!r.ok)throw new Error(await r.text());setStrategy(next);setSaved(true);setMessage("Settings saved; automatic optimization applied where historical data permits.");}catch(e:any){setError(e.message||"Could not save settings.");}finally{setLoading(false);}await screen();}} disabled={loading}>Save settings</button></div>
+        </section>}
+        {tab==="Strategy Settings"&&strategySection==="Backtesting"&&<section className="panel settings">
+          <div className="sectionTitle"><div><div className="eyebrow">HISTORICAL STRATEGY VALIDATION</div><h2>Historical backtest</h2><p>Proposed two-year evaluation using your current saved Atlas settings.</p></div></div>
+          <div className="settingsGrid">
+            <Field label="Historical period"><select value={backtestPeriod} onChange={e=>setBacktestPeriod(e.target.value)}><option value="1y">1 year</option><option value="2y">2 years</option><option value="3y">3 years</option><option value="5y">5 years</option></select></Field>
+            <Field label="Starting capital ($)"><input type="number" min="100" step="100" value={backtestCapital} onChange={e=>setBacktestCapital(e.target.value)}/></Field>
+            <Field label="Benchmark"><select value={backtestBenchmark} onChange={e=>setBacktestBenchmark(e.target.value)}><option value="SPY">SPY · S&amp;P 500</option><option value="QQQ">QQQ · Nasdaq 100</option><option value="none">No benchmark</option></select></Field>
+          </div>
+          <div className="riskNote"><ShieldCheck size={16}/>Configuration: current saved strategy · transaction costs excluded. Starting capital: ${Number(backtestCapital||0).toLocaleString()}.</div>
+          <div className="settingsActions"><button className="primaryButton" onClick={runBacktest} disabled={loading}>{loading?"Running diagnostic…":"Run historical diagnostic"}</button></div>
+          {backtest&&<div className="subsection"><h3>Diagnostic output</h3><div className="metricsGrid"><Metric label="SIGNAL OBSERVATIONS" value={String(backtest.trades??"—")}/><Metric label="WIN RATE" value={backtest.win_rate==null?"—":`${backtest.win_rate}%`}/><Metric label="AVERAGE SIGNAL RETURN" value={backtest.average_return==null?"—":`${backtest.average_return}%`}/><Metric label="SIGNAL DRAWDOWN" value={backtest.max_drawdown==null?"—":`${backtest.max_drawdown}%`}/></div><p className="muted">{backtest.note}</p>{(backtest.warnings||[]).map((w:string,i:number)=><p className="muted" key={i}>{w}</p>)}</div>}
+          <p className="muted">Important: this endpoint currently produces a historical signal-day diagnostic, not a portfolio-level execution backtest. It does not simulate $5,000 cash allocation, stop/target order sequencing, overlapping positions, or a comparable SPY portfolio return. Results must not be interpreted as proof that Atlas would have won.</p>
         </section>}
         {tab==="Strategy Settings"&&strategySection==="Learning"&&<section className="panel settings">
           <div className="sectionTitle"><div><div className="eyebrow">MODEL FEEDBACK LOOP</div><h2>Prediction accuracy</h2><p>Atlas records recommendation snapshots and evaluates their forward performance as enough market data becomes available.</p></div><button className="secondaryButton" onClick={getLearningData}>Refresh metrics</button></div>

@@ -147,3 +147,13 @@ This package intentionally contains no directories. Upload every file directly t
 The PWA manifest and icon PNG files are root-level files. `vite.config.ts` copies those root-level assets
 into the build output so the deployed app can serve `/manifest.webmanifest`, `/apple-touch-icon.png`,
 `/favicon-32.png`, and `/atlas-icon-512.png` without a `public/` folder.
+
+
+## Historical backtest diagnostic
+1. Upload every ZIP file directly to the repository root (do not create folders).
+2. Commit and allow Railway to redeploy.
+3. Open Atlas → Settings (gear) → Backtesting.
+4. Select 2 years, $5,000 starting capital, and SPY; current saved strategy and excluded transaction costs are the defaults.
+5. Select Run historical diagnostic.
+
+Important: this release exposes the requested test configuration and parameterizes the existing historical signal diagnostic. It is not yet a complete portfolio backtest. It does not simulate cash/position allocation, stop/target execution, overlapping positions, or a synchronized SPY portfolio. Treat its output as a diagnostic only, not as evidence of strategy profitability.

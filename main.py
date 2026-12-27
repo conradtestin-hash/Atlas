@@ -2405,38 +2405,44 @@ def backtest(payload:dict[str,Any]):
     try:
         strategy=StrategyPayload(**payload.get("strategy",{})).model_dump()
     except Exception as e: raise HTTPException(422,str(e))
-    # Basic historical momentum proxy: intentionally avoids pretending this is a full stop/target trade simulator.
+    period=str(payload.get("period","2y")).lower()
+    if period not in {"1y","2y","3y","5y"}: raise HTTPException(422,"Period must be 1y, 2y, 3y, or 5y.")
+    benchmark=str(payload.get("benchmark","SPY")).upper()
+    if benchmark not in {"SPY","QQQ","NONE"}: raise HTTPException(422,"Benchmark must be SPY, QQQ, or none.")
     tickers=strategy["universe"][:100]
-    returns=[]; equity=[1.0]; warnings=[]
-    histories, data_status = fetch_market_histories(tickers, period="2y", min_observations=100)
-    warnings.extend(data_status["warnings"])
+    returns=[]; warnings=[]
+    histories, data_status = fetch_market_histories(tickers, period=period, min_observations=100)
+    warnings.extend(data_status.get("warnings",[]))
     for ticker in tickers:
         try:
-            hist = histories.get(ticker)
-            if hist is None:
-                continue
+            hist=histories.get(ticker)
+            if hist is None: continue
             closes=hist["Close"].dropna()
             if len(closes)<100: continue
             daily=closes.pct_change().dropna()
             signal=(closes.pct_change(20)>0).shift(1).reindex(daily.index).fillna(False)
             strat=daily[signal]
             if len(strat): returns.extend(strat.tolist())
-        except Exception:
-            continue
-    if not returns:
-        raise HTTPException(502,"No historical data available for this universe.")
-    # Simple cross-sectional proxy statistics; not equivalent to portfolio-level execution simulation.
+        except Exception: continue
+    if not returns: raise HTTPException(502,"No historical data available for this universe.")
     import numpy as np
-    arr=np.array(returns,dtype=float)
-    wins=float((arr>0).mean()*100)
-    avg=float(arr.mean()*100)
-    cumulative=np.cumprod(1+arr)
-    peak=np.maximum.accumulate(cumulative)
-    dd=(cumulative/peak-1)*100
-    return {"trades":int(len(arr)),"win_rate":round(wins,1),"average_return":round(avg,3),
-            "max_drawdown":round(float(dd.min()),2),
-            "note":"Preliminary signal-day diagnostic, not a complete portfolio backtest. It does not yet model portfolio rebalancing, stop/target intraday order, slippage, or overlapping positions. Do not use it as proof of an edge.",
-            "warnings": warnings, "data_status": "cached_or_fresh_daily"}
+    arr=np.array(returns,dtype=float); wins=float((arr>0).mean()*100); avg=float(arr.mean()*100)
+    cumulative=np.cumprod(1+arr); peak=np.maximum.accumulate(cumulative); dd=(cumulative/peak-1)*100
+    benchmark_result=None
+    if benchmark!="NONE":
+        try:
+            bh,bs=fetch_market_histories([benchmark],period=period,min_observations=100)
+            warnings.extend(bs.get("warnings",[]))
+            b=bh.get(benchmark)
+            if b is not None:
+                bc=b["Close"].dropna()
+                if len(bc)>1: benchmark_result={"ticker":benchmark,"buy_hold_return_pct":round(float((bc.iloc[-1]/bc.iloc[0]-1)*100),2),"observations":int(len(bc))}
+        except Exception as exc: warnings.append(f"Benchmark data unavailable: {exc}")
+    return {"period":period,"starting_capital":float(payload.get("starting_capital",5000)),"benchmark":benchmark,
+            "transaction_costs_included":False,"trades":int(len(arr)),"win_rate":round(wins,1),"average_return":round(avg,3),
+            "max_drawdown":round(float(dd.min()),2),"benchmark_result":benchmark_result,
+            "note":"Preliminary historical signal-day diagnostic only. This is not a portfolio-level backtest: it does not apply the starting capital, position sizing, cash constraints, stop/target execution, overlapping positions, or a synchronized portfolio comparison against the benchmark. Do not interpret these metrics as simulated account returns or proof of an edge.",
+            "warnings":warnings,"data_status":"cached_or_fresh_daily","as_of":datetime.now(timezone.utc).isoformat()}
 
 if os.path.isdir("dist"):
     from fastapi.staticfiles import StaticFiles
