@@ -2400,49 +2400,176 @@ def optimize_strategy(payload: dict[str, Any]):
         "data_warnings":data_status["warnings"],"as_of":datetime.now(timezone.utc).isoformat()}
 
 
+
 @app.post("/api/backtest")
 def backtest(payload:dict[str,Any]):
+    """Portfolio-level historical simulation using point-in-time price-only factors.
+
+    Signals are formed after each daily close and executed at the next available
+    close. Stops/targets are checked against daily OHLC; when both are touched
+    on one bar, the conservative stop-first assumption is used.
+    """
     try:
         strategy=StrategyPayload(**payload.get("strategy",{})).model_dump()
-    except Exception as e: raise HTTPException(422,str(e))
+    except Exception as e:
+        raise HTTPException(422,str(e))
     period=str(payload.get("period","2y")).lower()
-    if period not in {"1y","2y","3y","5y"}: raise HTTPException(422,"Period must be 1y, 2y, 3y, or 5y.")
+    if period not in {"1y","2y","3y","5y"}:
+        raise HTTPException(422,"Period must be 1y, 2y, 3y, or 5y.")
     benchmark=str(payload.get("benchmark","SPY")).upper()
-    if benchmark not in {"SPY","QQQ","NONE"}: raise HTTPException(422,"Benchmark must be SPY, QQQ, or none.")
+    if benchmark not in {"SPY","QQQ","NONE"}:
+        raise HTTPException(422,"Benchmark must be SPY, QQQ, or none.")
+    capital=float(payload.get("starting_capital",5000))
+    if not math.isfinite(capital) or capital<100 or capital>100000000:
+        raise HTTPException(422,"Starting capital must be between $100 and $100,000,000.")
     tickers=strategy["universe"][:100]
-    returns=[]; warnings=[]
-    histories, data_status = fetch_market_histories(tickers, period=period, min_observations=100)
-    warnings.extend(data_status.get("warnings",[]))
-    for ticker in tickers:
-        try:
-            hist=histories.get(ticker)
-            if hist is None: continue
-            closes=hist["Close"].dropna()
-            if len(closes)<100: continue
-            daily=closes.pct_change().dropna()
-            signal=(closes.pct_change(20)>0).shift(1).reindex(daily.index).fillna(False)
-            strat=daily[signal]
-            if len(strat): returns.extend(strat.tolist())
-        except Exception: continue
-    if not returns: raise HTTPException(502,"No historical data available for this universe.")
+    symbols=list(dict.fromkeys(tickers+([] if benchmark=="NONE" else [benchmark])))
+    histories,data_status=fetch_market_histories(symbols,period=period,min_observations=100)
+    warnings=list(data_status.get("warnings",[]))
+    import pandas as pd
     import numpy as np
-    arr=np.array(returns,dtype=float); wins=float((arr>0).mean()*100); avg=float(arr.mean()*100)
-    cumulative=np.cumprod(1+arr); peak=np.maximum.accumulate(cumulative); dd=(cumulative/peak-1)*100
-    benchmark_result=None
-    if benchmark!="NONE":
+    frames={}
+    for ticker in symbols:
+        h=histories.get(ticker)
+        if h is None or len(h)<100: continue
         try:
-            bh,bs=fetch_market_histories([benchmark],period=period,min_observations=100)
-            warnings.extend(bs.get("warnings",[]))
-            b=bh.get(benchmark)
-            if b is not None:
-                bc=b["Close"].dropna()
-                if len(bc)>1: benchmark_result={"ticker":benchmark,"buy_hold_return_pct":round(float((bc.iloc[-1]/bc.iloc[0]-1)*100),2),"observations":int(len(bc))}
-        except Exception as exc: warnings.append(f"Benchmark data unavailable: {exc}")
-    return {"period":period,"starting_capital":float(payload.get("starting_capital",5000)),"benchmark":benchmark,
-            "transaction_costs_included":False,"trades":int(len(arr)),"win_rate":round(wins,1),"average_return":round(avg,3),
-            "max_drawdown":round(float(dd.min()),2),"benchmark_result":benchmark_result,
-            "note":"Preliminary historical signal-day diagnostic only. This is not a portfolio-level backtest: it does not apply the starting capital, position sizing, cash constraints, stop/target execution, overlapping positions, or a synchronized portfolio comparison against the benchmark. Do not interpret these metrics as simulated account returns or proof of an edge.",
-            "warnings":warnings,"data_status":"cached_or_fresh_daily","as_of":datetime.now(timezone.utc).isoformat()}
+            f=h.copy()
+            f.columns=[str(c).title() for c in f.columns]
+            if "Close" not in f: continue
+            for col in ("Open","High","Low","Close","Volume"):
+                if col not in f: f[col]=f["Close"] if col!="Volume" else 0
+            f=f[["Open","High","Low","Close","Volume"]].apply(pd.to_numeric,errors="coerce").dropna(subset=["Close"])
+            frames[ticker]=f
+        except Exception: continue
+    bench=frames.get(benchmark) if benchmark!="NONE" else None
+    eligible=[t for t in tickers if t in frames]
+    if len(eligible)<2:
+        raise HTTPException(502,"Not enough cached historical price data to run a portfolio backtest. Let Atlas finish downloading its market history, then retry.")
+    # Align on common trading dates, preserving only data actually available at each date.
+    dates=sorted(set.intersection(*[set(frames[t].index) for t in eligible]))
+    if bench is not None: dates=sorted(set(dates).intersection(set(bench.index)))
+    if len(dates)<110:
+        raise HTTPException(502,"Historical data is incomplete for the selected universe. Refresh the price history and retry.")
+    close=pd.DataFrame({t:frames[t]["Close"].reindex(dates) for t in eligible},index=dates)
+    high=pd.DataFrame({t:frames[t]["High"].reindex(dates) for t in eligible},index=dates)
+    low=pd.DataFrame({t:frames[t]["Low"].reindex(dates) for t in eligible},index=dates)
+    volume=pd.DataFrame({t:frames[t]["Volume"].reindex(dates) for t in eligible},index=dates)
+    bclose=bench["Close"].reindex(dates) if bench is not None else None
+    weights=strategy["weights"]
+    # Quality and valuation have no point-in-time fundamentals feed; explicitly
+    # exclude them and renormalize the price-observable factors.
+    available_factors={"momentum":weights.get("momentum",0),"relative_strength":weights.get("relative_strength",0),
+                       "risk":weights.get("risk",0),"liquidity":weights.get("liquidity",0)}
+    weight_sum=sum(available_factors.values())
+    if weight_sum<=0: raise HTTPException(422,"Current strategy has no usable price-based factor weights.")
+    norm={k:v/weight_sum for k,v in available_factors.items()}
+    if weights.get("quality",0)>0 or weights.get("valuation",0)>0:
+        warnings.append("Quality/valuation weights were excluded and remaining price-based weights renormalized because point-in-time historical fundamentals are not available in this data feed.")
+    rets=close.pct_change()
+    mom=close.pct_change(20)
+    rel= mom.sub(bclose.pct_change(20),axis=0) if bclose is not None else mom
+    vol=rets.rolling(20).std()*np.sqrt(252)
+    avgvol=volume.rolling(20).mean()
+    atr_pct=(high-low).rolling(14).mean()/close*100
+    score=pd.DataFrame(index=close.index,columns=close.columns,dtype=float)
+    for i in range(60,len(dates)):
+        idx=dates[i]
+        # Cross-sectional percentile scores use only data through prior close.
+        raw={}
+        for factor,series in (("momentum",mom.loc[idx]),("relative_strength",rel.loc[idx]),
+                              ("risk",-vol.loc[idx]),("liquidity",np.log1p(avgvol.loc[idx].clip(lower=0)))):
+            raw[factor]=series.rank(pct=True)*100
+        score.loc[idx]=sum(raw[k]*norm[k] for k in norm)
+    # Daily close signal, next-close execution. Rebalance weekly to avoid churn.
+    cash=capital; positions={}; lots=[]; closed=[]; equity_rows=[]; trade_log=[]
+    max_positions=max(1,min(int(strategy["primary_count"]),10))
+    cap_per_name=capital*0.20
+    risk_budget=capital*float(strategy["max_loss_pct"])/100
+    per_position_risk=risk_budget/max_positions
+    horizon=max(5,int(strategy["horizon_days"]))
+    for i in range(61,len(dates)):
+        day=dates[i]; prev=dates[i-1]
+        # Exit evaluation uses today's OHLC for positions held before today's close.
+        for ticker,pos in list(positions.items()):
+            op=float(frames[ticker].loc[day,"Open"]); hi=float(high.loc[day,ticker]); lo=float(low.loc[day,ticker]); px=float(close.loc[day,ticker])
+            reason=None; exit_px=px
+            if op<=pos["stop"]: reason="STOP_GAP"; exit_px=op
+            elif op>=pos["target"]: reason="TARGET_GAP"; exit_px=op
+            elif lo<=pos["stop"] and hi>=pos["target"]: reason="STOP_AMBIGUOUS_BAR"; exit_px=pos["stop"]
+            elif lo<=pos["stop"]: reason="STOP"; exit_px=pos["stop"]
+            elif hi>=pos["target"]: reason="TARGET"; exit_px=pos["target"]
+            elif (i-pos["entry_i"])>=horizon: reason="TIME_EXIT"
+            if reason:
+                proceeds=pos["shares"]*exit_px; cost=pos["shares"]*pos["entry"]
+                cash+=proceeds; pnl=proceeds-cost
+                closed.append(pnl); trade_log.append({"date":str(day.date()),"ticker":ticker,"action":"SELL","shares":pos["shares"],"price":round(exit_px,4),"reason":reason,"realized_pnl":round(pnl,2)})
+                del positions[ticker]
+        # Rebalance each fifth trading session using yesterday's completed data.
+        if i%5==0:
+            signal_scores=score.loc[prev].dropna().sort_values(ascending=False)
+            candidates=[]
+            for ticker,val in signal_scores.items():
+                px=float(close.loc[prev,ticker])
+                av=float(avgvol.loc[prev,ticker]) if pd.notna(avgvol.loc[prev,ticker]) else 0
+                atr=float(atr_pct.loc[prev,ticker]) if pd.notna(atr_pct.loc[prev,ticker]) else 999
+                if px>=strategy["min_price"] and av>=strategy["min_avg_volume"] and atr<=strategy["max_atr_pct"] and val>=strategy["min_score"]:
+                    candidates.append((ticker,float(val)))
+            chosen=[t for t,_ in candidates[:max_positions]]
+            # Exit names no longer selected only when horizon/stop/target has not already exited.
+            for ticker,pos in list(positions.items()):
+                if ticker not in chosen:
+                    px=float(close.loc[day,ticker]); cash+=pos["shares"]*px
+                    pnl=pos["shares"]*(px-pos["entry"]); closed.append(pnl)
+                    trade_log.append({"date":str(day.date()),"ticker":ticker,"action":"SELL","shares":pos["shares"],"price":round(px,4),"reason":"REBALANCE","realized_pnl":round(pnl,2)})
+                    del positions[ticker]
+            for ticker in chosen:
+                if ticker in positions or len(positions)>=max_positions: continue
+                px=float(close.loc[day,ticker])
+                atr=float((high[ticker]-low[ticker]).rolling(14).mean().iloc[i-1])
+                if not math.isfinite(atr) or atr<=0: continue
+                stop=max(0.01,px-1.5*atr); target=px+2*(px-stop)
+                risk_per_share=px-stop
+                shares=min(int(per_position_risk/risk_per_share),int(cap_per_name/px),int(cash/px))
+                if shares<1: continue
+                cost=shares*px; cash-=cost
+                positions[ticker]={"shares":shares,"entry":px,"stop":stop,"target":target,"entry_i":i}
+                trade_log.append({"date":str(day.date()),"ticker":ticker,"action":"BUY","shares":shares,"price":round(px,4),"reason":"TOP_RANKED_SIGNAL","stop":round(stop,4),"target":round(target,4)})
+        holdings=sum(pos["shares"]*float(close.loc[day,t]) for t,pos in positions.items())
+        equity_rows.append({"date":str(day.date()),"equity":cash+holdings,"cash":cash,"holdings":holdings})
+    if not equity_rows: raise HTTPException(502,"No portfolio observations could be simulated.")
+    eq=pd.DataFrame(equity_rows).set_index("date")
+    vals=eq["equity"].astype(float).values
+    total_return=(vals[-1]/capital-1)*100
+    years=max((len(vals)-1)/252,1/252)
+    annualized=((vals[-1]/capital)**(1/years)-1)*100 if vals[-1]>0 else -100
+    peak=np.maximum.accumulate(vals); drawdown=(vals/peak-1)*100
+    daily_returns=pd.Series(vals).pct_change().dropna()
+    sharpe=float((daily_returns.mean()/daily_returns.std())*np.sqrt(252)) if len(daily_returns)>2 and daily_returns.std()>0 else None
+    wins=sum(1 for x in closed if x>0); losses=sum(1 for x in closed if x<0)
+    gross_win=sum(x for x in closed if x>0); gross_loss=abs(sum(x for x in closed if x<0))
+    benchmark_result=None
+    if bclose is not None:
+        b=bclose.reindex(eq.index).dropna()
+        if len(b)>1:
+            br=(float(b.iloc[-1]/b.iloc[0]-1)*100)
+            benchmark_result={"ticker":benchmark,"buy_hold_return_pct":round(br,2),"ending_value":round(capital*(1+br/100),2),"observations":len(b)}
+    # Close open positions at final close for completed-trade statistics, while
+    # keeping final equity marked-to-market and open positions visible.
+    open_positions=[]
+    last_day=dates[-1]
+    for t,pos in positions.items():
+        px=float(close.loc[last_day,t]); open_positions.append({"ticker":t,"shares":pos["shares"],"entry":round(pos["entry"],4),"current_price":round(px,4),"stop":round(pos["stop"],4),"target":round(pos["target"],4),"unrealized_pnl":round(pos["shares"]*(px-pos["entry"]),2)})
+    curve=[{"date":str(d),"equity":round(float(r.equity),2),"cash":round(float(r.cash),2),"holdings":round(float(r.holdings),2)} for d,r in eq.iterrows()]
+    return {"simulation_type":"portfolio_level_daily_ohlc","period":period,"starting_capital":capital,"ending_value":round(float(vals[-1]),2),
+        "total_return_pct":round(total_return,2),"annualized_return_pct":round(annualized,2),"max_drawdown_pct":round(float(drawdown.min()),2),
+        "sharpe":round(sharpe,2) if sharpe is not None else None,"closed_trades":len(closed),"win_rate_pct":round(wins/len(closed)*100,1) if closed else None,
+        "profit_factor":round(gross_win/gross_loss,2) if gross_loss>0 else (None if gross_win==0 else "Infinity"),
+        "realized_pnl":round(float(sum(closed)),2),"unrealized_pnl":round(float(sum(x["unrealized_pnl"] for x in open_positions)),2),
+        "cash":round(float(cash),2),"holdings_value":round(float(sum(x["shares"]*float(close.loc[last_day,t]) for t,x in positions.items())),2),
+        "benchmark_result":benchmark_result,"equity_curve":curve,"trade_log":trade_log[-500:],"open_positions":open_positions,
+        "settings_used":{"primary_count":max_positions,"max_loss_pct":strategy["max_loss_pct"],"single_stock_cap_pct":20,"horizon_days":horizon,"weights":weights,"universe_size":len(tickers)},
+        "warnings":warnings+["Historical signals use price-only factor proxies. Quality and valuation cannot be reconstructed point-in-time from the available feed.","Daily OHLC simulation uses conservative stop-first handling when stop and target are both touched in one session.","No commissions, slippage, taxes, or dividend cash flows are included. Historical price adjustment behavior depends on the cached Yahoo Finance series."],
+        "data_status":"cached_daily_history","as_of":datetime.now(timezone.utc).isoformat()}
 
 if os.path.isdir("dist"):
     from fastapi.staticfiles import StaticFiles
