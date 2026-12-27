@@ -2784,11 +2784,11 @@ def _weight_sweep_worker(job_id: str, payload: dict):
 @app.post("/api/backtest/weight-sweep")
 def start_backtest_weight_sweep(payload:dict[str,Any], background_tasks: BackgroundTasks):
     job_id = str(uuid.uuid4())
-    # 13 profiles × up to 23 monthly windows; progress total is refined by worker.
+    # 60 profiles × up to 23 monthly windows; progress total is refined by worker.
     with _WEIGHT_SWEEP_LOCK:
-        _WEIGHT_SWEEP_JOBS[job_id] = {"job_id":job_id,"status":"queued","progress":0,"total":299,"message":"Queued weight sweep"}
+        _WEIGHT_SWEEP_JOBS[job_id] = {"job_id":job_id,"status":"queued","progress":0,"total":1380,"message":"Queued 60-profile weight sweep"}
     background_tasks.add_task(_weight_sweep_worker, job_id, dict(payload))
-    return {"job_id":job_id,"status":"queued","progress":0,"total":299,"message":"Weight sweep queued"}
+    return {"job_id":job_id,"status":"queued","progress":0,"total":1380,"message":"60-profile weight sweep queued"}
 
 @app.get("/api/backtest/weight-sweep/{job_id}")
 def get_backtest_weight_sweep(job_id:str):
@@ -2841,6 +2841,24 @@ def _compute_weight_sweep(payload:dict[str,Any], job_id:str|None=None):
       {"momentum":25,"relative_strength":25,"trend_quality":25,"risk":10,"liquidity":5,"volume_confirmation":10},
       {"momentum":25,"relative_strength":25,"trend_quality":20,"risk":10,"liquidity":10,"volume_confirmation":10}
     ]
+    # Expand the hand-picked seed set into a reproducible, broad search of 60
+    # distinct profiles. Every factor stays between 5% and 40%, in 5-point
+    # increments, and every profile sums to 100%. The seed makes runs comparable.
+    rng = random.Random(20261227)
+    seen = {tuple(p[k] for k in ("momentum","relative_strength","trend_quality","risk","liquidity","volume_confirmation")) for p in profiles}
+    factor_keys = ("momentum","relative_strength","trend_quality","risk","liquidity","volume_confirmation")
+    while len(profiles) < 60:
+        units = [1] * 6
+        remaining = 20 - 6
+        for _ in range(remaining):
+            units[rng.randrange(6)] += 1
+        rng.shuffle(units)
+        candidate = {k: int(v * 5) for k, v in zip(factor_keys, units)}
+        signature = tuple(candidate[k] for k in factor_keys)
+        if max(candidate.values()) > 40 or signature in seen:
+            continue
+        seen.add(signature)
+        profiles.append(candidate)
     split=max(1,min(len(windows)-1,int(len(windows)*0.70)))
     rows=[]
     total_runs=len(profiles)*len(windows)
@@ -2874,21 +2892,46 @@ def _compute_weight_sweep(payload:dict[str,Any], job_id:str|None=None):
     for pi,weights in enumerate(profiles,1):
         def stats(split_name):
             rr=[x for x in rows if x["profile_id"]==pi and x["split"]==split_name and "error" not in x]
-            if not rr:return {"valid":0,"avg_excess_pp":None,"median_excess_pp":None,"beat_spy":0,"win_rate_pct":None,"worst_excess_pp":None,"avg_drawdown_pct":None}
+            if not rr:return {"valid":0,"avg_excess_pp":None,"median_excess_pp":None,"beat_spy":0,"win_rate_pct":None,"worst_excess_pp":None,"avg_drawdown_pct":None,"avg_sharpe":None}
             ex=[x["excess_pp"] for x in rr]
+            sharpes=[float(x["sharpe"]) for x in rr if x.get("sharpe") is not None]
             return {"valid":len(rr),"avg_excess_pp":round(sum(ex)/len(ex),2),"median_excess_pp":round(float(pd.Series(ex).median()),2),
               "beat_spy":sum(v>0 for v in ex),"win_rate_pct":round(sum(v>0 for v in ex)/len(ex)*100,1),
-              "worst_excess_pp":round(min(ex),2),"avg_drawdown_pct":round(sum(x["max_drawdown_pct"] for x in rr)/len(rr),2)}
+              "worst_excess_pp":round(min(ex),2),"avg_drawdown_pct":round(sum(x["max_drawdown_pct"] for x in rr)/len(rr),2),
+              "avg_sharpe":round(sum(sharpes)/len(sharpes),2) if sharpes else None}
         tr=stats("train"); ho=stats("holdout")
         # Selection objective rewards average excess and consistency, penalizes severe negative windows and drawdown.
-        objective=(-999 if tr["valid"]<max(4,split-2) else (tr["avg_excess_pp"] or -999)+0.025*((tr["win_rate_pct"] or 0)-50)+0.08*(tr["worst_excess_pp"] or 0))
-        summaries.append({"profile_id":pi,"weights":weights,"train":tr,"holdout":ho,"selection_score":round(objective,3)})
+        objective=(-999 if tr["valid"]<max(4,split-2) else (tr["avg_excess_pp"] or -999)+0.035*((tr["win_rate_pct"] or 0)-50)+0.10*(tr["worst_excess_pp"] or 0)-0.08*abs(tr["avg_drawdown_pct"] or 0))
+        holdout_pass = bool(ho["valid"] >= max(2, len(windows)-split-1) and (ho["avg_excess_pp"] or -999) > 0 and (ho["win_rate_pct"] or 0) >= 60)
+        summaries.append({"profile_id":pi,"weights":weights,"train":tr,"holdout":ho,"selection_score":round(objective,3),"holdout_validation":"PASS" if holdout_pass else "NOT PASSED"})
     ranked=sorted(summaries,key=lambda x:x["selection_score"],reverse=True)
     best=ranked[0] if ranked else None
+    # Expanding-window walk-forward: for each later window, select a profile
+    # using only earlier windows, then score that chosen profile on the next
+    # unseen window. No future/holdout observations enter the selection step.
+    walk_forward=[]
+    warmup=max(5, min(8, split-1))
+    for wi in range(warmup, len(windows)):
+        prior=[]
+        for pi, weights in enumerate(profiles,1):
+            hist=[x for x in rows if x["profile_id"]==pi and "error" not in x and windows.index(next(w for w in windows if w["window_id"]==x["window_id"])) < wi]
+            if len(hist)<warmup: continue
+            ex=[x["excess_pp"] for x in hist]
+            score=sum(ex)/len(ex)+0.035*((sum(v>0 for v in ex)/len(ex)*100)-50)+0.10*min(ex)-0.08*abs(sum(x["max_drawdown_pct"] for x in hist)/len(hist))
+            prior.append((score,pi,weights))
+        if not prior: continue
+        _,chosen_id,chosen_weights=max(prior,key=lambda z:z[0])
+        test=next((x for x in rows if x["profile_id"]==chosen_id and x["window_id"]==windows[wi]["window_id"] and "error" not in x),None)
+        if test:
+            walk_forward.append({"window_id":test["window_id"],"start":test["start"],"end":test["end"],"profile_id":chosen_id,"weights":chosen_weights,"return_pct":test["return_pct"],"spy_return_pct":test["spy_return_pct"],"excess_pp":test["excess_pp"],"max_drawdown_pct":test["max_drawdown_pct"]})
+    wf_excess=[x["excess_pp"] for x in walk_forward]
+    walk_forward_summary={"windows":len(walk_forward),"avg_excess_pp":round(sum(wf_excess)/len(wf_excess),2) if wf_excess else None,"beat_spy":sum(v>0 for v in wf_excess),"win_rate_pct":round(sum(v>0 for v in wf_excess)/len(wf_excess)*100,1) if wf_excess else None,"worst_excess_pp":round(min(wf_excess),2) if wf_excess else None,"method":"Expanding-window selection: each test window uses only earlier windows to select its factor profile."}
     response = {"study":"two_month_weight_sweep","data_start":str(pd.Timestamp(common[0]).date()),"data_end":str(last.date()),
       "window_count":len(windows),"train_windows":split,"holdout_windows":len(windows)-split,"profiles_tested":len(profiles),
       "simulation_count":len(rows),"best_training_profile":best,"rankings":ranked,"results":rows,
-      "warnings":list(status.get("warnings",[]))+["Weights were selected using only the earlier 70% of chronological two-month windows; the later 30% is a holdout and must not be used to tune the selected profile.",
+      "validation_summary":{"profiles_passing_holdout":sum(1 for x in ranked if x["holdout_validation"]=="PASS"),"holdout_rule":"Positive average excess versus SPY and at least 60% of valid holdout windows beating SPY. This is a diagnostic threshold, not a guarantee."},
+      "walk_forward_summary":walk_forward_summary,"walk_forward_results":walk_forward,
+      "warnings":list(status.get("warnings",[]))+["60 reproducible profiles were tested. Profiles are ranked only on the earlier 70% of chronological two-month windows; the later 30% is held out and never used to rank or tune them.",
       "Windows overlap by design; win rates are descriptive and not independent observations.",
       "V2 factors are price-derived proxies: trend quality, relative strength, momentum, volatility risk, liquidity and volume confirmation. No point-in-time fundamentals, commissions, slippage or taxes are modeled.",
       "No weighting can be guaranteed to beat SPY consistently; a strong holdout result is evidence to investigate, not a forecast."]}
