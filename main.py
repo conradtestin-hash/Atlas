@@ -2835,13 +2835,37 @@ def backtest_weight_sweep(payload:dict[str,Any]):
         summaries.append({"profile_id":pi,"weights":weights,"train":tr,"holdout":ho,"selection_score":round(objective,3)})
     ranked=sorted(summaries,key=lambda x:x["selection_score"],reverse=True)
     best=ranked[0] if ranked else None
-    return {"study":"two_month_weight_sweep","data_start":str(pd.Timestamp(common[0]).date()),"data_end":str(last.date()),
+    response = {"study":"two_month_weight_sweep","data_start":str(pd.Timestamp(common[0]).date()),"data_end":str(last.date()),
       "window_count":len(windows),"train_windows":split,"holdout_windows":len(windows)-split,"profiles_tested":len(profiles),
       "simulation_count":len(rows),"best_training_profile":best,"rankings":ranked,"results":rows,
       "warnings":list(status.get("warnings",[]))+["Weights were selected using only the earlier 70% of chronological two-month windows; the later 30% is a holdout and must not be used to tune the selected profile.",
       "Windows overlap by design; win rates are descriptive and not independent observations.",
       "V2 factors are price-derived proxies: trend quality, relative strength, momentum, volatility risk, liquidity and volume confirmation. No point-in-time fundamentals, commissions, slippage or taxes are modeled.",
       "No weighting can be guaranteed to beat SPY consistently; a strong holdout result is evidence to investigate, not a forecast."]}
+    # Pandas/NumPy scalars (especially numpy.int64 counts) are not JSON serializable by FastAPI.
+    # Normalize the complete nested response before it reaches FastAPI's response encoder.
+    def _json_safe(value):
+        if isinstance(value, dict):
+            return {str(k): _json_safe(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple, set)):
+            return [_json_safe(v) for v in value]
+        if value is None or isinstance(value, (str, int, bool)):
+            return value
+        if isinstance(value, float):
+            import math
+            return value if math.isfinite(value) else None
+        # NumPy scalar types expose item(); convert them to native Python values.
+        item = getattr(value, "item", None)
+        if callable(item):
+            try:
+                return _json_safe(item())
+            except (TypeError, ValueError):
+                pass
+        # Convert pandas timestamps and other date-like scalar objects to ISO text.
+        if type(value).__module__.startswith("pandas") and callable(getattr(value, "isoformat", None)):
+            return value.isoformat()
+        return str(value)
+    return _json_safe(response)
 
 
 @app.post("/api/backtest/experiment")
