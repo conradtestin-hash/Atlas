@@ -2523,7 +2523,19 @@ def backtest(payload:dict[str,Any]):
     per_position_risk=risk_budget/max_positions
     horizon=max(5,int(strategy["horizon_days"]))
     first_trade_index=201 if scoring_model=="v2" else 61
-    for i in range(first_trade_index,len(dates)):
+    requested_start=payload.get("simulation_start")
+    requested_end=payload.get("simulation_end")
+    simulation_start_index=first_trade_index
+    simulation_end_index=len(dates)-1
+    if requested_start:
+        start_ts=pd.Timestamp(requested_start)
+        simulation_start_index=max(first_trade_index,next((j for j,d in enumerate(dates) if d>=start_ts),len(dates)))
+    if requested_end:
+        end_ts=pd.Timestamp(requested_end)
+        simulation_end_index=next((j for j in range(len(dates)-1,-1,-1) if dates[j]<=end_ts),-1)
+    if simulation_end_index-simulation_start_index<20:
+        raise HTTPException(422,"The selected simulation window has fewer than 21 usable trading sessions after indicator warmup.")
+    for i in range(simulation_start_index,simulation_end_index+1):
         day=dates[i]; prev=dates[i-1]
         # Exit evaluation uses today's OHLC for positions held before today's close.
         for ticker,pos in list(positions.items()):
@@ -2541,7 +2553,7 @@ def backtest(payload:dict[str,Any]):
                 closed.append(pnl); trade_log.append({"date":str(day.date()),"ticker":ticker,"action":"SELL","shares":pos["shares"],"price":round(exit_px,4),"reason":reason,"realized_pnl":round(pnl,2),"entry_price":round(pos["entry"],4),"return_pct":round((exit_px/pos["entry"]-1)*100,2),"holding_days":i-pos["entry_i"]})
                 del positions[ticker]
         # Rebalance each fifth trading session using yesterday's completed data.
-        if i%rebalance_days==0:
+        if (i-(simulation_start_index if requested_start else 0))%rebalance_days==0:
             signal_scores=score.loc[prev].dropna().sort_values(ascending=False)
             candidates=[]
             for ticker,val in signal_scores.items():
@@ -2590,14 +2602,14 @@ def backtest(payload:dict[str,Any]):
     gross_win=sum(x for x in closed if x>0); gross_loss=abs(sum(x for x in closed if x<0))
     benchmark_result=None
     if bclose is not None:
-        b=bclose.reindex(eq.index).dropna()
+        b=bclose.reindex(pd.to_datetime(eq.index)).dropna()
         if len(b)>1:
             br=(float(b.iloc[-1]/b.iloc[0]-1)*100)
             benchmark_result={"ticker":benchmark,"buy_hold_return_pct":round(br,2),"ending_value":round(capital*(1+br/100),2),"observations":len(b)}
     # Close open positions at final close for completed-trade statistics, while
     # keeping final equity marked-to-market and open positions visible.
     open_positions=[]
-    last_day=dates[-1]
+    last_day=dates[simulation_end_index]
     for t,pos in positions.items():
         px=float(close.loc[last_day,t]); open_positions.append({"ticker":t,"shares":pos["shares"],"entry":round(pos["entry"],4),"current_price":round(px,4),"stop":round(pos["stop"],4),"target":round(pos["target"],4),"unrealized_pnl":round(pos["shares"]*(px-pos["entry"]),2)})
     curve=[{"date":str(d),"equity":round(float(r.equity),2),"cash":round(float(r.cash),2),"holdings":round(float(r.holdings),2)} for d,r in eq.iterrows()]
@@ -2630,7 +2642,7 @@ def backtest(payload:dict[str,Any]):
         sd=segment/np.maximum.accumulate(segment)-1
         return {"return_pct":round((segment[-1]/segment[0]-1)*100,2),"max_drawdown_pct":round(float(sd.min()*100),2),"observations":len(segment)}
     out_of_sample={"method":"Chronological 70% development / 30% holdout split; fixed settings throughout; no optimization performed.","development":segment_stats(vals[:split]),"holdout":segment_stats(vals[split:])}
-    return {"simulation_type":"portfolio_level_daily_ohlc","period":period,"starting_capital":capital,"ending_value":round(float(vals[-1]),2),
+    return {"simulation_type":"portfolio_level_daily_ohlc","period":period,"simulation_start":str(dates[simulation_start_index].date()),"simulation_end":str(last_day.date()),"starting_capital":capital,"ending_value":round(float(vals[-1]),2),
         "total_return_pct":round(total_return,2),"annualized_return_pct":round(annualized,2),"max_drawdown_pct":round(float(drawdown.min()),2),
         "sharpe":round(sharpe,2) if sharpe is not None else None,"closed_trades":len(closed),"win_rate_pct":round(wins/len(closed)*100,1) if closed else None,
         "profit_factor":round(gross_win/gross_loss,2) if gross_loss>0 else (None if gross_win==0 else "Infinity"),
@@ -2642,6 +2654,108 @@ def backtest(payload:dict[str,Any]):
         "settings_used":{"scoring_model":scoring_model,"primary_count":max_positions,"max_loss_pct":strategy["max_loss_pct"],"single_stock_cap_pct":20,"horizon_days":horizon,"stop_atr":stop_atr,"target_r":target_r,"rebalance_days":rebalance_days,"min_score":min_score_override,"min_hold_days":min_hold_days,"weights":weights,"regime_filter":regime_filter,"adaptive_sizing":adaptive_sizing,"universe_size":len(tickers)},
         "warnings":warnings+["Historical signals use price-only factor proxies. Quality and valuation cannot be reconstructed point-in-time from the available feed.","Daily OHLC simulation uses conservative stop-first handling when stop and target are both touched in one session.","No commissions, slippage, taxes, or dividend cash flows are included. Historical price adjustment behavior depends on the cached Yahoo Finance series."],
         "data_status":"cached_daily_history","as_of":datetime.now(timezone.utc).isoformat()}
+
+
+@app.post("/api/backtest/rolling-study")
+def backtest_rolling_study(payload:dict[str,Any]):
+    """Evaluate the four Atlas model variants across 12 non-overlapping and 23 rolling two-month windows."""
+    import pandas as pd
+    base=dict(payload)
+    try:
+        strategy=StrategyPayload(**base.get("strategy",{})).model_dump()
+    except Exception as e:
+        raise HTTPException(422,str(e))
+    capital=float(base.get("starting_capital",5000))
+    benchmark=str(base.get("benchmark","SPY")).upper()
+    variants=[("original","original",False,False),("v2","v2",False,False),
+              ("v2_regime","v2",True,False),("v2_regime_adaptive","v2",True,True)]
+    # Fetch once to establish the actual common market-data calendar; each simulation
+    # then reuses the application's history cache and includes indicator warm-up data.
+    syms=list(dict.fromkeys(strategy["universe"][:100]+[benchmark]))
+    histories,status=fetch_market_histories(syms,period="3y",min_observations=100)
+    valid=[t for t in strategy["universe"][:100] if t in histories and histories[t] is not None and len(histories[t])>=100]
+    if len(valid)<2 or benchmark not in histories:
+        raise HTTPException(502,"Insufficient cached three-year price history for the rolling study. Refresh market history and retry.")
+    common=sorted(set.intersection(*[set(histories[t].index) for t in valid]+[set(histories[benchmark].index)]))
+    if len(common)<500:
+        raise HTTPException(502,"The available history does not cover two years plus indicator warm-up.")
+    last=pd.Timestamp(common[-1]).normalize()
+    # Use 12 consecutive, adjacent two-calendar-month windows ending at the latest
+    # available session, plus 23 monthly-start rolling windows.
+    def session_on_or_after(day):
+        return next((d for d in common if pd.Timestamp(d).normalize()>=pd.Timestamp(day).normalize()),None)
+    def session_on_or_before(day):
+        return next((d for d in reversed(common) if pd.Timestamp(d).normalize()<=pd.Timestamp(day).normalize()),None)
+    rolling=[]
+    for offset in range(22,-1,-1):
+        st=last-pd.DateOffset(months=offset+1)
+        en=st+pd.DateOffset(months=2)-pd.Timedelta(days=1)
+        a=session_on_or_after(st); b=session_on_or_before(min(en,last))
+        if a is not None and b is not None and a<b:
+            rolling.append({"window_id":f"rolling_{len(rolling)+1:02d}","start":str(pd.Timestamp(a).date()),"end":str(pd.Timestamp(b).date()),"type":"rolling_monthly"})
+    consecutive=[]
+    for k in range(12):
+        st=last-pd.DateOffset(months=(12-k)*2)
+        en=st+pd.DateOffset(months=2)-pd.Timedelta(days=1)
+        a=session_on_or_after(st); b=session_on_or_before(min(en,last))
+        if a is not None and b is not None and a<b:
+            consecutive.append({"window_id":f"consecutive_{k+1:02d}","start":str(pd.Timestamp(a).date()),"end":str(pd.Timestamp(b).date()),"type":"consecutive"})
+    windows=consecutive+rolling
+    if not windows:
+        raise HTTPException(502,"Could not construct usable two-month windows from the available price history.")
+    all_results=[]
+    for window in windows:
+        for name,scoring,regime,adaptive in variants:
+            run={**base,"strategy":strategy,"period":"3y","benchmark":benchmark,
+                 "starting_capital":capital,"simulation_start":window["start"],"simulation_end":window["end"],
+                 "scoring_model":scoring,"regime_filter":regime,"adaptive_sizing":adaptive,
+                 "stop_atr":float(base.get("stop_atr",2.0)),"target_r":float(base.get("target_r",1.5)),
+                 "rebalance_days":int(base.get("rebalance_days",5)),"min_hold_days":int(base.get("min_hold_days",0))}
+            try:
+                result=backtest(run)
+                spy=(result.get("benchmark_result") or {}).get("buy_hold_return_pct")
+                all_results.append({**window,"model_variant":name,"return_pct":result["total_return_pct"],
+                    "spy_return_pct":spy,"excess_vs_spy_pp":round(result["total_return_pct"]-(spy or 0),2),
+                    "max_drawdown_pct":result["max_drawdown_pct"],"sharpe":result["sharpe"],
+                    "profit_factor":result["profit_factor"],"closed_trades":result["closed_trades"],
+                    "ending_value":result["ending_value"]})
+            except HTTPException as e:
+                all_results.append({**window,"model_variant":name,"error":str(e.detail)})
+    summaries={}
+    for name,_,_,_ in variants:
+        rows=[x for x in all_results if x["model_variant"]==name and "error" not in x]
+        def avg(key):
+            vals=[float(x[key]) for x in rows if x.get(key) is not None and isinstance(x.get(key),(int,float))]
+            return round(sum(vals)/len(vals),2) if vals else None
+        summaries[name]={"valid_windows":len(rows),"avg_return_pct":avg("return_pct"),
+            "median_return_pct":round(float(pd.Series([x["return_pct"] for x in rows]).median()),2) if rows else None,
+            "avg_spy_return_pct":avg("spy_return_pct"),"avg_excess_vs_spy_pp":avg("excess_vs_spy_pp"),
+            "periods_beating_spy":sum(1 for x in rows if x.get("excess_vs_spy_pp",-999)>0),
+            "win_rate_vs_spy_pct":round(sum(1 for x in rows if x.get("excess_vs_spy_pp",-999)>0)/len(rows)*100,1) if rows else None,
+            "worst_period_pct":min([x["return_pct"] for x in rows],default=None),
+            "avg_max_drawdown_pct":avg("max_drawdown_pct"),"avg_sharpe":avg("sharpe"),"total_trades":sum(x["closed_trades"] for x in rows)}
+    def summarize_group(group_type):
+        out={}
+        for name,_,_,_ in variants:
+            rows=[x for x in all_results if x["model_variant"]==name and x.get("type")==group_type and "error" not in x]
+            out[name]={"valid_windows":len(rows),"avg_return_pct":round(sum(x["return_pct"] for x in rows)/len(rows),2) if rows else None,
+                "avg_spy_return_pct":round(sum(x["spy_return_pct"] for x in rows if x.get("spy_return_pct") is not None)/max(1,sum(1 for x in rows if x.get("spy_return_pct") is not None)),2) if rows else None,
+                "avg_excess_vs_spy_pp":round(sum(x["excess_vs_spy_pp"] for x in rows)/len(rows),2) if rows else None,
+                "periods_beating_spy":sum(1 for x in rows if x.get("excess_vs_spy_pp",-999)>0),
+                "win_rate_vs_spy_pct":round(sum(1 for x in rows if x.get("excess_vs_spy_pp",-999)>0)/len(rows)*100,1) if rows else None,
+                "worst_period_pct":min([x["return_pct"] for x in rows],default=None),
+                "avg_max_drawdown_pct":round(sum(x["max_drawdown_pct"] for x in rows)/len(rows),2) if rows else None}
+        return out
+    rankings=sorted(summaries,key=lambda n:(summaries[n]["avg_excess_vs_spy_pp"] if summaries[n]["avg_excess_vs_spy_pp"] is not None else -999,
+        summaries[n]["win_rate_vs_spy_pct"] if summaries[n]["win_rate_vs_spy_pct"] is not None else -1),reverse=True)
+    return {"study":"two_month_rolling","data_start":str(pd.Timestamp(common[0]).date()),"data_end":str(last.date()),
+        "starting_capital":capital,"benchmark":benchmark,"window_counts":{"consecutive":len(consecutive),"rolling_monthly":len(rolling)},
+        "model_count":len(variants),"run_count":len(all_results),"summaries":summaries,"summary_by_window_type":{"consecutive":summarize_group("consecutive"),"rolling_monthly":summarize_group("rolling_monthly")},"consistency_ranking":rankings,
+        "results":all_results,"warnings":list(status.get("warnings",[]))+[
+            "Rolling monthly windows overlap and are not statistically independent.",
+            "Each window is independently initialized with the same starting capital; positions are not carried between windows.",
+            "Signals use price-only factors and cached Yahoo Finance history; no commissions, slippage, taxes, or dividend cash flows are included.",
+            "This is a retrospective comparison, not a live forecast or guarantee of future outperformance."]}
 
 
 @app.post("/api/backtest/experiment")
