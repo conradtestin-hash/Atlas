@@ -2502,7 +2502,7 @@ def backtest(payload:dict[str,Any]):
             if reason:
                 proceeds=pos["shares"]*exit_px; cost=pos["shares"]*pos["entry"]
                 cash+=proceeds; pnl=proceeds-cost
-                closed.append(pnl); trade_log.append({"date":str(day.date()),"ticker":ticker,"action":"SELL","shares":pos["shares"],"price":round(exit_px,4),"reason":reason,"realized_pnl":round(pnl,2)})
+                closed.append(pnl); trade_log.append({"date":str(day.date()),"ticker":ticker,"action":"SELL","shares":pos["shares"],"price":round(exit_px,4),"reason":reason,"realized_pnl":round(pnl,2),"entry_price":round(pos["entry"],4),"return_pct":round((exit_px/pos["entry"]-1)*100,2),"holding_days":i-pos["entry_i"]})
                 del positions[ticker]
         # Rebalance each fifth trading session using yesterday's completed data.
         if i%5==0:
@@ -2520,7 +2520,7 @@ def backtest(payload:dict[str,Any]):
                 if ticker not in chosen:
                     px=float(close.loc[day,ticker]); cash+=pos["shares"]*px
                     pnl=pos["shares"]*(px-pos["entry"]); closed.append(pnl)
-                    trade_log.append({"date":str(day.date()),"ticker":ticker,"action":"SELL","shares":pos["shares"],"price":round(px,4),"reason":"REBALANCE","realized_pnl":round(pnl,2)})
+                    trade_log.append({"date":str(day.date()),"ticker":ticker,"action":"SELL","shares":pos["shares"],"price":round(px,4),"reason":"REBALANCE","realized_pnl":round(pnl,2),"entry_price":round(pos["entry"],4),"return_pct":round((px/pos["entry"]-1)*100,2),"holding_days":i-pos["entry_i"]})
                     del positions[ticker]
             for ticker in chosen:
                 if ticker in positions or len(positions)>=max_positions: continue
@@ -2560,6 +2560,35 @@ def backtest(payload:dict[str,Any]):
     for t,pos in positions.items():
         px=float(close.loc[last_day,t]); open_positions.append({"ticker":t,"shares":pos["shares"],"entry":round(pos["entry"],4),"current_price":round(px,4),"stop":round(pos["stop"],4),"target":round(pos["target"],4),"unrealized_pnl":round(pos["shares"]*(px-pos["entry"]),2)})
     curve=[{"date":str(d),"equity":round(float(r.equity),2),"cash":round(float(r.cash),2),"holdings":round(float(r.holdings),2)} for d,r in eq.iterrows()]
+    sell_trades=[x for x in trade_log if x.get("action")=="SELL"]
+    def summarize_trades(items):
+        pnls=[float(x.get("realized_pnl",0)) for x in items]
+        wins_n=sum(1 for v in pnls if v>0); gw=sum(v for v in pnls if v>0); gl=abs(sum(v for v in pnls if v<0))
+        return {"trades":len(items),"wins":wins_n,"losses":sum(1 for v in pnls if v<0),"win_rate_pct":round(wins_n/len(items)*100,1) if items else None,"realized_pnl":round(sum(pnls),2),"average_pnl":round(sum(pnls)/len(items),2) if items else 0,"profit_factor":round(gw/gl,2) if gl else (None if not gw else "Infinity"),"average_return_pct":round(sum(float(x.get("return_pct",0)) for x in items)/len(items),2) if items else 0}
+    by_ticker=[]
+    for ticker in sorted(set(x["ticker"] for x in sell_trades)):
+        by_ticker.append({"ticker":ticker,**summarize_trades([x for x in sell_trades if x["ticker"]==ticker])})
+    by_ticker.sort(key=lambda x:x["realized_pnl"])
+    by_exit_reason=[]
+    for reason in sorted(set(x.get("reason","UNKNOWN") for x in sell_trades)):
+        by_exit_reason.append({"reason":reason,**summarize_trades([x for x in sell_trades if x.get("reason","UNKNOWN")==reason])})
+    stop_review=[]
+    for trade in sell_trades:
+        if not str(trade.get("reason","")).startswith("STOP"): continue
+        try: idx=dates.index(pd.Timestamp(trade["date"]))
+        except ValueError: continue
+        future=close[trade["ticker"]].iloc[idx+1:idx+21].dropna()
+        if len(future)<5: continue
+        ep=float(trade["price"]); up=(float(future.max())/ep-1)*100; down=(float(future.min())/ep-1)*100
+        stop_review.append({"ticker":trade["ticker"],"date":trade["date"],"exit_price":round(ep,4),"max_upside_next_20d_pct":round(up,2),"max_downside_next_20d_pct":round(down,2),"recovered_3pct":bool(up>=3),"observations":len(future)})
+    stop_diagnostics={"stopped_trades_reviewed":len(stop_review),"recovered_3pct_count":sum(1 for x in stop_review if x["recovered_3pct"]),"recovered_3pct_pct":round(sum(1 for x in stop_review if x["recovered_3pct"])/len(stop_review)*100,1) if stop_review else None,"examples":stop_review[:100],"method":"Post-exit 20-session price path; diagnostic only, not proof a stop was wrong."}
+    rebalance_count=sum(1 for x in sell_trades if x.get("reason")=="REBALANCE")
+    split=max(1,min(len(vals)-1,int(len(vals)*0.70)))
+    def segment_stats(segment):
+        if len(segment)<2: return {"return_pct":None,"max_drawdown_pct":None,"observations":len(segment)}
+        sd=segment/np.maximum.accumulate(segment)-1
+        return {"return_pct":round((segment[-1]/segment[0]-1)*100,2),"max_drawdown_pct":round(float(sd.min()*100),2),"observations":len(segment)}
+    out_of_sample={"method":"Chronological 70% development / 30% holdout split; fixed settings throughout; no optimization performed.","development":segment_stats(vals[:split]),"holdout":segment_stats(vals[split:])}
     return {"simulation_type":"portfolio_level_daily_ohlc","period":period,"starting_capital":capital,"ending_value":round(float(vals[-1]),2),
         "total_return_pct":round(total_return,2),"annualized_return_pct":round(annualized,2),"max_drawdown_pct":round(float(drawdown.min()),2),
         "sharpe":round(sharpe,2) if sharpe is not None else None,"closed_trades":len(closed),"win_rate_pct":round(wins/len(closed)*100,1) if closed else None,
@@ -2567,6 +2596,7 @@ def backtest(payload:dict[str,Any]):
         "realized_pnl":round(float(sum(closed)),2),"unrealized_pnl":round(float(sum(x["unrealized_pnl"] for x in open_positions)),2),
         "cash":round(float(cash),2),"holdings_value":round(float(sum(x["shares"]*float(close.loc[last_day,t]) for t,x in positions.items())),2),
         "benchmark_result":benchmark_result,"equity_curve":curve,"trade_log":trade_log[-500:],"open_positions":open_positions,
+        "diagnostics":{"by_ticker":by_ticker,"by_exit_reason":by_exit_reason,"stop_review":stop_diagnostics,"rebalance":{"rebalance_exits":rebalance_count,"all_closed_trades":len(sell_trades),"rebalance_share_pct":round(rebalance_count/len(sell_trades)*100,1) if sell_trades else None},"out_of_sample":out_of_sample},
         "settings_used":{"primary_count":max_positions,"max_loss_pct":strategy["max_loss_pct"],"single_stock_cap_pct":20,"horizon_days":horizon,"weights":weights,"universe_size":len(tickers)},
         "warnings":warnings+["Historical signals use price-only factor proxies. Quality and valuation cannot be reconstructed point-in-time from the available feed.","Daily OHLC simulation uses conservative stop-first handling when stop and target are both touched in one session.","No commissions, slippage, taxes, or dividend cash flows are included. Historical price adjustment behavior depends on the cached Yahoo Finance series."],
         "data_status":"cached_daily_history","as_of":datetime.now(timezone.utc).isoformat()}

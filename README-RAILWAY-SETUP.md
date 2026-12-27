@@ -147,3 +147,13 @@ This package intentionally contains no directories. Upload every file directly t
 The PWA manifest and icon PNG files are root-level files. `vite.config.ts` copies those root-level assets
 into the build output so the deployed app can serve `/manifest.webmanifest`, `/apple-touch-icon.png`,
 `/favicon-32.png`, and `/atlas-icon-512.png` without a `public/` folder.
+
+## Backtest diagnostics update
+
+The Backtesting results now include descriptive diagnostics for the selected run:
+- Realized trade performance by ticker and exit reason.
+- Rebalance exit count and share of closed trades.
+- Post-stop 20-session price-path review (diagnostic only; not proof a stop was wrong).
+- Chronological 70% development / 30% holdout performance using unchanged settings. This is a holdout report, not an optimizer or proof of predictive edge.
+
+The diagnostics use the same cached daily Yahoo Finance history as the portfolio simulation. They do not correct for survivorship bias, unavailable point-in-time fundamentals, dividends, slippage, taxes, or commissions. No strategy settings are automatically changed.
