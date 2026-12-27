@@ -308,7 +308,7 @@ function App() {
           <div className="subsection"><h3>Cash activity</h3>{cash?.transactions?.length?cash.transactions.map((t:any)=><div className="versionRow" key={t.id}><span><b>{t.action.replaceAll("_"," ").replace(/^./, (x:string)=>x.toUpperCase())} · {money(t.amount)}</b><small>{new Date(t.created_at).toLocaleString()} {t.note?`· ${t.note}`:""}</small></span><span><b>{money(t.total_after-t.reserved_after)} available</b><small>{money(t.reserved_after)} reserved</small></span></div>):<p className="muted">Loading cash history…</p>}</div>
           <div className="riskNote"><ShieldCheck size={16}/>Cash movements are separate from stock purchases. Available cash will be reduced by purchases when trade tracking is enabled; reserves cannot be allocated to recommendations.</div>
         </section>}
-        {tab==="Strategy Settings"&&<div className="strategySubnav">{(["Settings","Learning"] as const).map(section=><button key={section} className={strategySection===section?"active":""} onClick={()=>setStrategySection(section)}>{section}</button>)}</div>}
+        {tab==="Strategy Settings"&&<div className="strategySubnav">{(["Settings","Backtesting","Learning"] as const).map(section=><button key={section} className={strategySection===section?"active":""} onClick={()=>setStrategySection(section)}>{section}</button>)}</div>}
         {tab==="Strategy Settings"&&strategySection==="Settings"&&<section className="panel settings">
           <div className="sectionTitle"><div><div className="eyebrow">YOUR INVESTMENT RULES</div><h2>Strategy settings</h2><p>Just three settings. Atlas automatically optimizes the scoring model and applies it when data supports it.</p></div></div>
           <div className="settingsGrid">
@@ -318,6 +318,26 @@ function App() {
           </div>
           <div className="riskNote"><ShieldCheck size={16}/>Optimization is automatic. Your investment window, planned loss and target return guide recommendations and position sizing. Changes apply to new recommendations; existing positions are never silently changed.</div>
           <div className="settingsActions"><button className="primaryButton" onClick={async()=>{setLoading(true);try{const universe=tickerText.split(/[\s,;]+/).map(x=>x.trim().toUpperCase()).filter(Boolean);let next={...strategy,universe};const opt=await fetch(`${API}/api/strategy/optimize`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy:next})});if(opt.ok){const result=await opt.json();if(result.weights && result.holdout_improved && (result.holdout_periods||0)>=2){next={...next,weights:result.weights};setOptimization(result);}}const r=await fetch(`${API}/api/strategies`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(next)});if(!r.ok)throw new Error(await r.text());setStrategy(next);setSaved(true);setMessage("Settings saved; automatic optimization applied where historical data permits.");}catch(e:any){setError(e.message||"Could not save settings.");}finally{setLoading(false);}await screen();}} disabled={loading}>Save settings</button></div>
+        </section>}
+        {tab==="Strategy Settings"&&strategySection==="Backtesting"&&<section className="panel settings">
+          <div className="sectionTitle"><div><div className="eyebrow">HISTORICAL PORTFOLIO SIMULATION</div><h2>Backtesting</h2><p>Test the saved Atlas rules against historical daily market data. Default test: two years, $5,000 starting capital, compared with SPY.</p></div><button className="primaryButton" onClick={runBacktest} disabled={loading}>{loading?"Running backtest…":"Run backtest"}</button></div>
+          {backtest&&<><div className="metricsGrid">
+            <Metric label="ENDING VALUE" value={`$${Number(backtest.ending_value||0).toLocaleString(undefined,{maximumFractionDigits:2})}`}/>
+            <Metric label="TOTAL RETURN" value={`${backtest.total_return_pct}%`}/>
+            <Metric label="ANNUALIZED RETURN" value={`${backtest.annualized_return_pct}%`}/>
+            <Metric label="MAX DRAWDOWN" value={`${backtest.max_drawdown_pct}%`}/>
+            <Metric label="CLOSED TRADES" value={String(backtest.closed_trades??0)}/>
+            <Metric label="WIN RATE" value={backtest.win_rate_pct==null?"—":`${backtest.win_rate_pct}%`}/>
+            <Metric label="PROFIT FACTOR" value={backtest.profit_factor==null?"—":String(backtest.profit_factor)}/>
+            <Metric label="SHARPE" value={backtest.sharpe==null?"—":String(backtest.sharpe)}/>
+            <Metric label="REALIZED P/L" value={`$${Number(backtest.realized_pnl||0).toFixed(2)}`}/>
+            <Metric label="UNREALIZED P/L" value={`$${Number(backtest.unrealized_pnl||0).toFixed(2)}`}/>
+          </div>
+          {backtest.benchmark_result&&<div className="riskNote">{backtest.benchmark_result.ticker} buy-and-hold: {backtest.benchmark_result.buy_hold_return_pct}% · ending value ${Number(backtest.benchmark_result.ending_value).toLocaleString(undefined,{maximumFractionDigits:2})}.</div>}
+          <div className="subsection"><h3>Equity history</h3><div className="tableWrap"><table><thead><tr><th>Date</th><th>Account value</th><th>Cash</th><th>Holdings</th></tr></thead><tbody>{(backtest.equity_curve||[]).filter((_:any,i:number,a:any[])=>i===0||i===a.length-1||i%20===0).map((x:any)=><tr key={x.date}><td>{x.date}</td><td>${Number(x.equity).toFixed(2)}</td><td>${Number(x.cash).toFixed(2)}</td><td>${Number(x.holdings).toFixed(2)}</td></tr>)}</tbody></table></div></div>
+          <div className="subsection"><h3>Trade history</h3><div className="tableWrap"><table><thead><tr><th>Date</th><th>Ticker</th><th>Action</th><th>Shares</th><th>Price</th><th>Reason</th><th>Realized P/L</th></tr></thead><tbody>{(backtest.trade_log||[]).map((x:any,i:number)=><tr key={i}><td>{x.date}</td><td>{x.ticker}</td><td>{x.action}</td><td>{x.shares}</td><td>${x.price}</td><td>{x.reason}</td><td>{x.realized_pnl==null?"—":`$${x.realized_pnl}`}</td></tr>)}</tbody></table></div></div>
+          {(backtest.warnings||[]).map((w:string,i:number)=><p className="muted" key={i}>{w}</p>)}</>}
+          {!backtest&&<p className="muted">Run a test to generate portfolio returns, benchmark comparison, drawdown, trade statistics and the full trade ledger.</p>}
         </section>}
         {tab==="Strategy Settings"&&strategySection==="Learning"&&<section className="panel settings">
           <div className="sectionTitle"><div><div className="eyebrow">MODEL FEEDBACK LOOP</div><h2>Prediction accuracy</h2><p>Atlas records recommendation snapshots and evaluates their forward performance as enough market data becomes available.</p></div><button className="secondaryButton" onClick={getLearningData}>Refresh metrics</button></div>
