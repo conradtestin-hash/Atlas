@@ -188,3 +188,7 @@ The result screen provides separate highest-return, lowest-drawdown, and highest
 The Backtesting page includes a **Factor Weight Sweep**. It tests 13 predeclared V2 price-factor weighting profiles across complete rolling two-calendar-month windows, with $5,000 starting capital and SPY as the benchmark. Profiles are ranked using only the earliest 70% of chronological windows; the latest 30% is held out and reported separately. The endpoint is `POST /api/backtest/weight-sweep`.
 
 The six V2 price-derived factors are momentum, relative strength, trend quality, volatility risk, liquidity, and volume confirmation. They are not historical accounting-fundamental measures. The sweep is an exploratory robustness test, not a guarantee of beating SPY. Rolling windows overlap, and Yahoo Finance history, execution assumptions, missing historical universe membership, trading costs, slippage and taxes remain limitations.
+
+
+## Asynchronous Factor Weight Sweep
+The factor weight sweep now starts as a background job and immediately returns a job ID. The frontend polls `GET /api/backtest/weight-sweep/{job_id}` every two seconds and displays completed simulations. Job state is held in process memory; a Railway restart or redeploy will interrupt an active run, and jobs are not durable across restarts. Run one sweep at a time.

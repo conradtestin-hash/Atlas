@@ -1631,3 +1631,5 @@ body {
     min-width: 760px;
   }
 }
+
+.progressTrack{height:8px;background:rgba(140,160,180,.18);border-radius:99px;overflow:hidden;margin:10px 0 6px}.progressFill{height:100%;background:var(--accent,#25c6b7);border-radius:99px;transition:width .25s ease}

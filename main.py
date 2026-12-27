@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from typing import Any
 
 import yfinance as yf
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import create_engine, text, inspect
@@ -2760,8 +2760,46 @@ def backtest_rolling_study(payload:dict[str,Any]):
             "This is a retrospective comparison, not a live forecast or guarantee of future outperformance."]}
 
 
+# Background weight-sweep jobs are held in process memory. This avoids tying up the
+# browser request; the UI polls progress and receives the final result when ready.
+_WEIGHT_SWEEP_JOBS = {}
+_WEIGHT_SWEEP_LOCK = threading.Lock()
+
+def _weight_sweep_worker(job_id: str, payload: dict):
+    with _WEIGHT_SWEEP_LOCK:
+        _WEIGHT_SWEEP_JOBS[job_id]["status"] = "running"
+    try:
+        result = _compute_weight_sweep(payload, job_id)
+        with _WEIGHT_SWEEP_LOCK:
+            job = _WEIGHT_SWEEP_JOBS.get(job_id)
+            if job is not None:
+                job.update({"status":"completed","progress":job["total"],"result":result,"completed_at":datetime.now(timezone.utc).isoformat()})
+    except Exception as exc:
+        logging.exception("Weight sweep job %s failed", job_id)
+        with _WEIGHT_SWEEP_LOCK:
+            job = _WEIGHT_SWEEP_JOBS.get(job_id)
+            if job is not None:
+                job.update({"status":"failed","error":str(exc)[:1000],"completed_at":datetime.now(timezone.utc).isoformat()})
+
 @app.post("/api/backtest/weight-sweep")
-def backtest_weight_sweep(payload:dict[str,Any]):
+def start_backtest_weight_sweep(payload:dict[str,Any], background_tasks: BackgroundTasks):
+    job_id = str(uuid.uuid4())
+    # 13 profiles × up to 23 monthly windows; progress total is refined by worker.
+    with _WEIGHT_SWEEP_LOCK:
+        _WEIGHT_SWEEP_JOBS[job_id] = {"job_id":job_id,"status":"queued","progress":0,"total":299,"message":"Queued weight sweep"}
+    background_tasks.add_task(_weight_sweep_worker, job_id, dict(payload))
+    return {"job_id":job_id,"status":"queued","progress":0,"total":299,"message":"Weight sweep queued"}
+
+@app.get("/api/backtest/weight-sweep/{job_id}")
+def get_backtest_weight_sweep(job_id:str):
+    with _WEIGHT_SWEEP_LOCK:
+        job = _WEIGHT_SWEEP_JOBS.get(job_id)
+        if job is None:
+            raise HTTPException(404,"Weight sweep job not found. It may have expired after a server restart.")
+        # Avoid returning bulky result while queued/running.
+        return dict(job)
+
+def _compute_weight_sweep(payload:dict[str,Any], job_id:str|None=None):
     """Compare a predeclared set of V2 price-factor weights on identical 60-calendar-day windows.
     The first 70% of chronological windows selects weights; the final 30% is untouched holdout.
     """
@@ -2805,6 +2843,11 @@ def backtest_weight_sweep(payload:dict[str,Any]):
     ]
     split=max(1,min(len(windows)-1,int(len(windows)*0.70)))
     rows=[]
+    total_runs=len(profiles)*len(windows)
+    if job_id:
+        with _WEIGHT_SWEEP_LOCK:
+            if job_id in _WEIGHT_SWEEP_JOBS:
+                _WEIGHT_SWEEP_JOBS[job_id].update({"total":total_runs,"message":"Running historical simulations"})
     for pi,weights in enumerate(profiles,1):
         for wi,w in enumerate(windows):
             run={**base,"strategy":strategy,"period":"3y","benchmark":benchmark,"starting_capital":capital,
@@ -2820,6 +2863,13 @@ def backtest_weight_sweep(payload:dict[str,Any]):
                   "sharpe":r.get("sharpe"),"trades":r.get("closed_trades",0)})
             except HTTPException as e:
                 rows.append({**w,"profile_id":pi,"weights":weights,"split":"train" if wi<split else "holdout","error":str(e.detail)})
+            finally:
+                if job_id:
+                    with _WEIGHT_SWEEP_LOCK:
+                        job = _WEIGHT_SWEEP_JOBS.get(job_id)
+                        if job is not None:
+                            job["progress"] = len(rows)
+                            job["message"] = f"Completed {len(rows)} of {total_runs} simulations"
     summaries=[]
     for pi,weights in enumerate(profiles,1):
         def stats(split_name):
