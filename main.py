@@ -2463,38 +2463,67 @@ def backtest(payload:dict[str,Any]):
     volume=pd.DataFrame({t:frames[t]["Volume"].reindex(dates) for t in eligible},index=dates)
     bclose=bench["Close"].reindex(dates) if bench is not None else None
     weights=strategy["weights"]
-    # Quality and valuation have no point-in-time fundamentals feed; explicitly
-    # exclude them and renormalize the price-observable factors.
-    available_factors={"momentum":weights.get("momentum",0),"relative_strength":weights.get("relative_strength",0),
-                       "risk":weights.get("risk",0),"liquidity":weights.get("liquidity",0)}
-    weight_sum=sum(available_factors.values())
-    if weight_sum<=0: raise HTTPException(422,"Current strategy has no usable price-based factor weights.")
-    norm={k:v/weight_sum for k,v in available_factors.items()}
-    if weights.get("quality",0)>0 or weights.get("valuation",0)>0:
-        warnings.append("Quality/valuation weights were excluded and remaining price-based weights renormalized because point-in-time historical fundamentals are not available in this data feed.")
+    scoring_model=str(payload.get("scoring_model","v2")).lower()
+    if scoring_model not in {"original","v2"}: raise HTTPException(422,"scoring_model must be original or v2.")
     rets=close.pct_change()
-    mom=close.pct_change(20)
-    rel= mom.sub(bclose.pct_change(20),axis=0) if bclose is not None else mom
+    mom20=close.pct_change(20)
+    mom60=close.pct_change(60)
+    rel20=mom20.sub(bclose.pct_change(20),axis=0) if bclose is not None else mom20
+    rel60=mom60.sub(bclose.pct_change(60),axis=0) if bclose is not None else mom60
     vol=rets.rolling(20).std()*np.sqrt(252)
     avgvol=volume.rolling(20).mean()
+    vol_ratio=volume/avgvol.replace(0,np.nan)
     atr_pct=(high-low).rolling(14).mean()/close*100
     score=pd.DataFrame(index=close.index,columns=close.columns,dtype=float)
-    for i in range(60,len(dates)):
-        idx=dates[i]
-        # Cross-sectional percentile scores use only data through prior close.
-        raw={}
-        for factor,series in (("momentum",mom.loc[idx]),("relative_strength",rel.loc[idx]),
-                              ("risk",-vol.loc[idx]),("liquidity",np.log1p(avgvol.loc[idx].clip(lower=0)))):
-            raw[factor]=series.rank(pct=True)*100
-        score.loc[idx]=sum(raw[k]*norm[k] for k in norm)
-    # Daily close signal, next-close execution. Rebalance weekly to avoid churn.
+    if scoring_model=="original":
+        available_factors={"momentum":weights.get("momentum",0),"relative_strength":weights.get("relative_strength",0),
+                           "risk":weights.get("risk",0),"liquidity":weights.get("liquidity",0)}
+        weight_sum=sum(available_factors.values())
+        if weight_sum<=0: raise HTTPException(422,"Current strategy has no usable price-based factor weights.")
+        norm={k:v/weight_sum for k,v in available_factors.items()}
+        for i in range(60,len(dates)):
+            idx=dates[i]
+            raw={"momentum":mom20.loc[idx].rank(pct=True)*100,
+                 "relative_strength":rel20.loc[idx].rank(pct=True)*100,
+                 "risk":(-vol.loc[idx]).rank(pct=True)*100,
+                 "liquidity":np.log1p(avgvol.loc[idx].clip(lower=0)).rank(pct=True)*100}
+            score.loc[idx]=sum(raw[k]*norm[k] for k in norm)
+    else:
+        sma50=close.rolling(50).mean()
+        sma200=close.rolling(200).mean()
+        trend_quality=(close/sma50-1)*100+(sma50/sma200-1)*100
+        momentum_blend=0.40*mom20+0.60*mom60
+        relative_blend=0.40*rel20+0.60*rel60
+        for i in range(200,len(dates)):
+            idx=dates[i]
+            raw={"momentum":momentum_blend.loc[idx].rank(pct=True)*100,
+                 "relative_strength":relative_blend.loc[idx].rank(pct=True)*100,
+                 "trend_quality":trend_quality.loc[idx].rank(pct=True)*100,
+                 "risk":(-vol.loc[idx]).rank(pct=True)*100,
+                 "liquidity":np.log1p(avgvol.loc[idx].clip(lower=0)).rank(pct=True)*100,
+                 "volume_confirmation":vol_ratio.loc[idx].rank(pct=True)*100}
+            score.loc[idx]=(0.25*raw["momentum"]+0.25*raw["relative_strength"]+
+                            0.20*raw["trend_quality"]+0.10*raw["risk"]+
+                            0.10*raw["liquidity"]+0.10*raw["volume_confirmation"])
+    # Benchmark regime uses only prior-day values at each rebalance.
+    regime_filter=bool(payload.get("regime_filter",False))
+    adaptive_sizing=bool(payload.get("adaptive_sizing",False))
+    regime_series={d:"NEUTRAL" for d in dates}
+    if bclose is not None:
+        b50=bclose.rolling(50).mean(); b200=bclose.rolling(200).mean()
+        for d in dates:
+            if pd.isna(b50.loc[d]) or pd.isna(b200.loc[d]): continue
+            if bclose.loc[d]>b50.loc[d] and b50.loc[d]>b200.loc[d]: regime_series[d]="BULL"
+            elif bclose.loc[d]<b50.loc[d] and b50.loc[d]<b200.loc[d]: regime_series[d]="BEAR"
+        # Daily close signal, next-close execution. Rebalance weekly to avoid churn.
     cash=capital; positions={}; lots=[]; closed=[]; equity_rows=[]; trade_log=[]
     max_positions=max(1,min(int(strategy["primary_count"]),10))
     cap_per_name=capital*0.20
     risk_budget=capital*float(strategy["max_loss_pct"])/100
     per_position_risk=risk_budget/max_positions
     horizon=max(5,int(strategy["horizon_days"]))
-    for i in range(61,len(dates)):
+    first_trade_index=201 if scoring_model=="v2" else 61
+    for i in range(first_trade_index,len(dates)):
         day=dates[i]; prev=dates[i-1]
         # Exit evaluation uses today's OHLC for positions held before today's close.
         for ticker,pos in list(positions.items()):
@@ -2521,6 +2550,9 @@ def backtest(payload:dict[str,Any]):
                 atr=float(atr_pct.loc[prev,ticker]) if pd.notna(atr_pct.loc[prev,ticker]) else 999
                 if px>=strategy["min_price"] and av>=strategy["min_avg_volume"] and atr<=strategy["max_atr_pct"] and val>=min_score_override:
                     candidates.append((ticker,float(val)))
+            current_regime=regime_series.get(prev,"NEUTRAL")
+            if regime_filter and current_regime=="BEAR":
+                candidates=[]
             chosen=[t for t,_ in candidates[:max_positions]]
             # Exit names no longer selected only when horizon/stop/target has not already exited.
             for ticker,pos in list(positions.items()):
@@ -2536,7 +2568,9 @@ def backtest(payload:dict[str,Any]):
                 if not math.isfinite(atr) or atr<=0: continue
                 stop=max(0.01,px-stop_atr*atr); target=px+target_r*(px-stop)
                 risk_per_share=px-stop
-                shares=min(int(per_position_risk/risk_per_share),int(cap_per_name/px),int(cash/px))
+                regime_multiplier=(1.0 if current_regime=="BULL" else 0.65 if current_regime=="NEUTRAL" else 0.35)
+                if not adaptive_sizing: regime_multiplier=1.0
+                shares=min(int((per_position_risk*regime_multiplier)/risk_per_share),int((cap_per_name*regime_multiplier)/px),int(cash/px))
                 if shares<1: continue
                 cost=shares*px; cash-=cost
                 positions[ticker]={"shares":shares,"entry":px,"stop":stop,"target":target,"entry_i":i}
@@ -2604,50 +2638,77 @@ def backtest(payload:dict[str,Any]):
         "cash":round(float(cash),2),"holdings_value":round(float(sum(x["shares"]*float(close.loc[last_day,t]) for t,x in positions.items())),2),
         "benchmark_result":benchmark_result,"equity_curve":curve,"trade_log":trade_log[-500:],"open_positions":open_positions,
         "diagnostics":{"by_ticker":by_ticker,"by_exit_reason":by_exit_reason,"stop_review":stop_diagnostics,"rebalance":{"rebalance_exits":rebalance_count,"all_closed_trades":len(sell_trades),"rebalance_share_pct":round(rebalance_count/len(sell_trades)*100,1) if sell_trades else None},"out_of_sample":out_of_sample},
-        "settings_used":{"primary_count":max_positions,"max_loss_pct":strategy["max_loss_pct"],"single_stock_cap_pct":20,"horizon_days":horizon,"stop_atr":stop_atr,"target_r":target_r,"rebalance_days":rebalance_days,"min_score":min_score_override,"min_hold_days":min_hold_days,"weights":weights,"universe_size":len(tickers)},
+        "regime_summary":{"bull_days":sum(1 for d in dates if regime_series.get(d)=="BULL"),"neutral_days":sum(1 for d in dates if regime_series.get(d)=="NEUTRAL"),"bear_days":sum(1 for d in dates if regime_series.get(d)=="BEAR"),"regime_filter_enabled":regime_filter,"adaptive_sizing_enabled":adaptive_sizing},
+        "settings_used":{"scoring_model":scoring_model,"primary_count":max_positions,"max_loss_pct":strategy["max_loss_pct"],"single_stock_cap_pct":20,"horizon_days":horizon,"stop_atr":stop_atr,"target_r":target_r,"rebalance_days":rebalance_days,"min_score":min_score_override,"min_hold_days":min_hold_days,"weights":weights,"regime_filter":regime_filter,"adaptive_sizing":adaptive_sizing,"universe_size":len(tickers)},
         "warnings":warnings+["Historical signals use price-only factor proxies. Quality and valuation cannot be reconstructed point-in-time from the available feed.","Daily OHLC simulation uses conservative stop-first handling when stop and target are both touched in one session.","No commissions, slippage, taxes, or dividend cash flows are included. Historical price adjustment behavior depends on the cached Yahoo Finance series."],
         "data_status":"cached_daily_history","as_of":datetime.now(timezone.utc).isoformat()}
 
 
 @app.post("/api/backtest/experiment")
 def backtest_experiment(payload:dict[str,Any]):
-    """Run a controlled grid of backtests over the same period and universe."""
+    """Compare model architecture and risk settings over identical dates and universe."""
     base=dict(payload)
-    try:
-        strategy=StrategyPayload(**base.get("strategy",{})).model_dump()
-    except Exception as e:
-        raise HTTPException(422,str(e))
+    try: strategy=StrategyPayload(**base.get("strategy",{})).model_dump()
+    except Exception as e: raise HTTPException(422,str(e))
     period=str(base.get("period","2y")).lower()
     if period not in {"1y","2y","3y","5y"}: raise HTTPException(422,"Period must be 1y, 2y, 3y, or 5y.")
+    model_variants=base.get("model_variants",["original","v2","v2_regime","v2_regime_adaptive"])
+    valid_variants={"original","v2","v2_regime","v2_regime_adaptive"}
+    if not model_variants or any(v not in valid_variants for v in model_variants):
+        raise HTTPException(422,"Unknown model variant.")
     stops=base.get("stop_atr_values",[1.5,2.0,2.5])
     targets=base.get("target_r_values",[1.5,2.0])
     rebalances=base.get("rebalance_days_values",[5,10])
     scores=base.get("min_score_values",[strategy["min_score"]])
     holds=base.get("min_hold_days_values",[0])
-    combos=[(float(st),float(tg),int(rb),float(sc),int(mh)) for st in stops for tg in targets for rb in rebalances for sc in scores for mh in holds]
-    if not combos or len(combos)>36: raise HTTPException(422,"Choose between 1 and 36 experiment combinations.")
+    combos=[(variant,float(st),float(tg),int(rb),float(sc),int(mh)) for variant in model_variants
+            for st in stops for tg in targets for rb in rebalances for sc in scores for mh in holds]
+    if not combos or len(combos)>72: raise HTTPException(422,"Choose no more than 72 experiment combinations.")
     results=[]
-    for n,(st,tg,rb,sc,mh) in enumerate(combos,1):
-        run_payload={**base,"strategy":strategy,"stop_atr":st,"target_r":tg,"rebalance_days":rb,"min_score":sc,"min_hold_days":mh}
+    for n,(variant,st,tg,rb,sc,mh) in enumerate(combos,1):
+        regime=variant in {"v2_regime","v2_regime_adaptive"}
+        adaptive=variant=="v2_regime_adaptive"
+        run_payload={**base,"strategy":strategy,"scoring_model":"original" if variant=="original" else "v2",
+            "regime_filter":regime,"adaptive_sizing":adaptive,"stop_atr":st,"target_r":tg,
+            "rebalance_days":rb,"min_score":sc,"min_hold_days":mh}
         try:
             r=backtest(run_payload)
-            results.append({"experiment":n,"settings":{"stop_atr":st,"target_r":tg,"rebalance_days":rb,"min_score":sc,"min_hold_days":mh},
+            results.append({"experiment":n,"model_variant":variant,
+                "settings":{"model_variant":variant,"stop_atr":st,"target_r":tg,"rebalance_days":rb,
+                            "min_score":sc,"min_hold_days":mh,"regime_filter":regime,"adaptive_sizing":adaptive},
                 "total_return_pct":r["total_return_pct"],"annualized_return_pct":r["annualized_return_pct"],
                 "max_drawdown_pct":r["max_drawdown_pct"],"profit_factor":r["profit_factor"],
                 "win_rate_pct":r["win_rate_pct"],"closed_trades":r["closed_trades"],
                 "ending_value":r["ending_value"],"sharpe":r["sharpe"],
                 "benchmark_return_pct":(r.get("benchmark_result") or {}).get("buy_hold_return_pct"),
+                "excess_return_pct":round(r["total_return_pct"]-(r.get("benchmark_result") or {}).get("buy_hold_return_pct",0),2),
                 "realized_pnl":r["realized_pnl"],"unrealized_pnl":r["unrealized_pnl"]})
         except HTTPException as e:
-            results.append({"experiment":n,"settings":{"stop_atr":st,"target_r":tg,"rebalance_days":rb,"min_score":sc,"min_hold_days":mh},"error":str(e.detail)})
+            results.append({"experiment":n,"model_variant":variant,
+                "settings":{"model_variant":variant,"stop_atr":st,"target_r":tg,"rebalance_days":rb,
+                            "min_score":sc,"min_hold_days":mh,"regime_filter":regime,"adaptive_sizing":adaptive},
+                "error":str(e.detail)})
     valid=[x for x in results if "error" not in x]
-    ranked=sorted(valid,key=lambda x:(x["total_return_pct"],x["profit_factor"] if isinstance(x["profit_factor"],(int,float)) else 0),reverse=True)
+    by_return=sorted(valid,key=lambda x:x["total_return_pct"],reverse=True)
+    by_drawdown=sorted(valid,key=lambda x:x["max_drawdown_pct"],reverse=True)
+    by_sharpe=sorted(valid,key=lambda x:(x["sharpe"] if x["sharpe"] is not None else -999),reverse=True)
     return {"period":period,"starting_capital":float(base.get("starting_capital",5000)),
         "benchmark":str(base.get("benchmark","SPY")).upper(),"experiment_count":len(results),
-        "valid_count":len(valid),"results":results,"ranked_experiments":[x["experiment"] for x in ranked],
-        "best_return":ranked[0] if ranked else None,
-        "baseline":next((x for x in valid if x["settings"]["stop_atr"]==1.5 and x["settings"]["target_r"]==2.0 and x["settings"]["rebalance_days"]==5 and x["settings"]["min_hold_days"]==0),None),
-        "methodology":"All combinations use the same period, starting capital, benchmark, strategy universe and scoring rules. Only listed parameters change. Results are historical comparisons, not a guarantee of future performance. Ranking is descriptive and should be confirmed on an untouched holdout period."}
+        "valid_count":len(valid),"results":results,
+        "rankings":{"highest_return":[x["experiment"] for x in by_return],
+                    "lowest_drawdown":[x["experiment"] for x in by_drawdown],
+                    "best_sharpe":[x["experiment"] for x in by_sharpe]},
+        "best_return":by_return[0] if by_return else None,
+        "best_drawdown":by_drawdown[0] if by_drawdown else None,
+        "best_sharpe":by_sharpe[0] if by_sharpe else None,
+        "model_comparison":{variant:{"count":sum(1 for x in valid if x["model_variant"]==variant),
+            "average_return_pct":round(sum(x["total_return_pct"] for x in valid if x["model_variant"]==variant)/
+                max(1,sum(1 for x in valid if x["model_variant"]==variant)),2),
+            "best_return_pct":max([x["total_return_pct"] for x in valid if x["model_variant"]==variant],default=None),
+            "average_excess_return_pct":round(sum(x["excess_return_pct"] for x in valid if x["model_variant"]==variant)/
+                max(1,sum(1 for x in valid if x["model_variant"]==variant)),2)}
+            for variant in model_variants},
+        "methodology":"All variants use identical dates, capital, benchmark, universe and parameter grid. Original scoring is compared with V2 price-only scoring, V2 plus bearish-regime entry filter, and V2 plus regime filter and adaptive sizing. Rankings are in-sample diagnostics, not proof of future outperformance. Use a separate untouched holdout period before selecting a model."}
 
 if os.path.isdir("dist"):
     from fastapi.staticfiles import StaticFiles

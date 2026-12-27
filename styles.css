@@ -1604,3 +1604,30 @@ body {
     padding-top: 18px !important;
   }
 }
+
+
+/* Experiment comparison tables: preserve all metrics on narrow iPhone screens. */
+.experimentTable {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+}
+.experimentTable table {
+  min-width: 760px;
+  width: max-content;
+}
+.experimentTable th,
+.experimentTable td {
+  white-space: nowrap;
+}
+@media (max-width: 640px) {
+  .experimentTable {
+    margin-right: -2px;
+    padding-bottom: 8px;
+  }
+  .experimentTable table {
+    min-width: 760px;
+  }
+}

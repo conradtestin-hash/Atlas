@@ -171,3 +171,14 @@ The historical backtest now uses a price-only V2 scoring model:
 Market regime is derived from the benchmark's 50-day and 200-day moving averages using prior-day data. The default backtest enables the regime filter and adaptive sizing: bearish regimes suppress new candidate entries and neutral regimes reduce position sizing. These are research settings, not guarantees of outperformance.
 
 Historical fundamentals are not included because the available Yahoo Finance price feed does not provide reliable point-in-time fundamentals. The backtest requires at least 200 trading sessions for V2 indicators. Validate results on an untouched period before using any settings.
+
+
+## Model architecture experiment comparison
+
+The Strategy Experimenter now compares four variants on the same historical dates, starting capital, benchmark, universe, and parameter grid:
+- `original`: legacy 20-day momentum / relative-strength / volatility / liquidity scoring.
+- `v2`: blended 20/60-day momentum and relative strength, trend quality, volatility, liquidity, and relative-volume confirmation.
+- `v2_regime`: V2 plus a bearish-market entry filter based on benchmark 50/200-day moving averages.
+- `v2_regime_adaptive`: V2 plus the bearish-market entry filter and reduced position sizing in neutral regimes.
+
+The result screen provides separate highest-return, lowest-drawdown, and highest-Sharpe rankings, plus average performance by model variant and excess return versus SPY. This is an in-sample comparison. Use a separate holdout period before selecting a model. Historical fundamentals are not included because the available data feed does not provide reliable point-in-time fundamentals.
