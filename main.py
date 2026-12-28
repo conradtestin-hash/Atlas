@@ -110,10 +110,6 @@ _MARKET_DATA_BATCH_SIZE = max(1, min(20, int(os.getenv("YF_BATCH_SIZE", "5"))))
 _YAHOO_RATE_LIMIT_COOLDOWN_SECONDS = max(60, int(os.getenv("YF_RATE_LIMIT_COOLDOWN_SECONDS", "300")))
 _LAST_YAHOO_REQUEST_MONOTONIC = 0.0
 
-def _market_date_today():
-    """Return the current U.S. equity-market calendar date (not the Railway UTC date)."""
-    return datetime.now(ZoneInfo("America/New_York")).date()
-
 class StrategyPayload(BaseModel):
     name: str = Field(min_length=2, max_length=80)
     horizon_days: int = Field(ge=5, le=252)
@@ -573,9 +569,7 @@ def _claim_market_data_batch(batch_size=None):
             WHERE ticker IN (
                 SELECT ticker FROM market_data_sync_queue
                 WHERE status='pending'
-                ORDER BY CASE WHEN ticker='SPY' THEN 0
-                              WHEN ticker IN (SELECT ticker FROM strategy_selected_stocks) THEN 1
-                              ELSE 2 END,
+                ORDER BY CASE WHEN ticker IN (SELECT ticker FROM strategy_selected_stocks) THEN 0 ELSE 1 END,
                          requested_at,ticker LIMIT :limit
             )
             RETURNING ticker,period,min_observations,attempts"""),
@@ -590,7 +584,7 @@ def _download_yahoo_batch(tickers, period):
     cached = _load_cached_histories(symbols)
     min_needed = 170 if period == "2y" else 80
     days_requested = 730 if period == "2y" else 365
-    today = pd.Timestamp(_market_date_today())
+    today = pd.Timestamp.now().normalize()
     cutoff = today - pd.Timedelta(days=days_requested - 10)
     incremental = all(
         ticker in cached and len(cached[ticker]) >= min_needed
@@ -632,7 +626,7 @@ def _download_yahoo_batch(tickers, period):
 
 
 def _download_intraday_quotes(tickers):
-    """Fetch the latest available 5-minute bar for the requested symbols."""
+    """Fetch the latest available 15-minute bar for the requested symbols."""
     import pandas as pd
     symbols = list(dict.fromkeys(tickers))
     if not symbols:
@@ -641,7 +635,7 @@ def _download_intraday_quotes(tickers):
     logger = logging.getLogger("yfinance")
     logger.addHandler(capture)
     try:
-        raw = yf.download(tickers=symbols, period="5d", interval="5m",
+        raw = yf.download(tickers=symbols, period="5d", interval="15m",
                           prepost=True, auto_adjust=False, progress=False,
                           threads=False, timeout=35, group_by="ticker",
                           multi_level_index=True)
@@ -677,7 +671,7 @@ def _download_intraday_quotes(tickers):
     if quotes:
         fetched = datetime.now(timezone.utc).isoformat()
         rows = [{"ticker": t, "price": q["price"], "stamp": q["timestamp"],
-                 "fetched": fetched, "interval": "5m"} for t, q in quotes.items()]
+                 "fetched": fetched, "interval": "15m"} for t, q in quotes.items()]
         with engine.begin() as conn:
             conn.execute(text("""INSERT INTO market_quote_cache
                 (ticker,price,quote_timestamp,fetched_at,interval)
@@ -756,7 +750,7 @@ def _download_one_yahoo_symbol(ticker, period):
     import pandas as pd
     cached = _load_cached_histories([ticker]).get(ticker)
     min_needed = 170 if period == "2y" else 80
-    today = pd.Timestamp(_market_date_today())
+    today = pd.Timestamp.now().normalize()
     days_requested = 730 if period == "2y" else 365
     coverage_cutoff = today - pd.Timedelta(days=days_requested - 10)
     use_incremental = (cached is not None and len(cached) >= min_needed
@@ -937,7 +931,7 @@ def _start_market_data_worker():
 
 def _history_is_stale(index, today=None):
     import pandas as pd
-    today = today or pd.Timestamp(_market_date_today())
+    today = today or pd.Timestamp.now().normalize()
     if index is None or len(index) == 0:
         return True
     age_days = max(0, int((today - pd.Timestamp(index.max()).normalize()).days))
@@ -956,8 +950,8 @@ def fetch_market_histories(tickers, period="1y", min_observations=80):
     symbols = list(dict.fromkeys(str(x).upper() for x in tickers if x))
     histories = _load_cached_histories(symbols)
     days_requested = 730 if period == "2y" else 365
-    cutoff = pd.Timestamp(_market_date_today()) - pd.Timedelta(days=days_requested - 10)
-    today = pd.Timestamp(_market_date_today())
+    cutoff = pd.Timestamp.now().normalize() - pd.Timedelta(days=days_requested - 10)
+    today = pd.Timestamp.now().normalize()
     needs_refresh = []
     for ticker in symbols:
         hist = histories.get(ticker)
@@ -1415,12 +1409,12 @@ def refresh_status():
             "prices_refresh_detail": price_row[2] if price_row else None,
             "last_refresh_attempt_at": price_row[0] if price_row and price_row[0] else None,
             "latest_daily_price_date": daily,
-            "recommendation_schedule": "Once per U.S. equity market day at 9:35 a.m. America/New_York; price-only quotes refresh every 5 minutes during regular market hours"}
+            "recommendation_schedule": "Every 10 minutes during U.S. market hours"}
 
 
 @app.post("/api/market-data/refresh-prices")
 def refresh_prices(payload: dict[str, Any]):
-    """Fast price-only refresh: one batched 5-minute quote request, no screening."""
+    """Fast price-only refresh: one batched intraday request, no history queue or screening."""
     raw = payload.get("tickers") or []
     if not isinstance(raw, list):
         raise HTTPException(422, "Tickers must be a list.")
@@ -1441,7 +1435,7 @@ def refresh_prices(payload: dict[str, Any]):
                     status=excluded.status,detail=excluded.detail"""), {"at": now, "detail": detail})
             return {"requested": len(tickers), "updated": 0, "failed": tickers,
                     "completed_at": now, "status": "no_new_data", "detail": detail}
-        detail = f"Updated {len(quotes)} of {len(tickers)} requested symbols using the latest available 5-minute bars."
+        detail = f"Updated {len(quotes)} of {len(tickers)} requested symbols using the latest available 15-minute bars."
         with engine.begin() as conn:
             conn.execute(text("""INSERT INTO atlas_refresh_log(refresh_key,completed_at,status,detail)
                 VALUES ('manual_prices',:at,'success',:detail)
@@ -1458,145 +1452,39 @@ def refresh_prices(payload: dict[str, Any]):
         raise HTTPException(503, f"Price-only refresh failed: {exc}")
 
 
-def _observed_fixed_holiday(year, month, day):
-    holiday = datetime(year, month, day).date()
-    if holiday.weekday() == 5:
-        return holiday - timedelta(days=1)
-    if holiday.weekday() == 6:
-        return holiday + timedelta(days=1)
-    return holiday
-
-
-def _easter_sunday(year):
-    # Gregorian computus; used to identify Good Friday market closures.
-    a = year % 19
-    b, c = divmod(year, 100)
-    d, e = divmod(b, 4)
-    f = (b + 8) // 25
-    g = (b - f + 1) // 3
-    h = (19 * a + b - d - g + 15) % 30
-    i, k = divmod(c, 4)
-    l = (32 + 2 * e + 2 * i - h - k) % 7
-    m = (a + 11 * h + 22 * l) // 451
-    month = (h + l - 7 * m + 114) // 31
-    day = ((h + l - 7 * m + 114) % 31) + 1
-    return datetime(year, month, day).date()
-
-
-def _nth_weekday(year, month, weekday, n):
-    first = datetime(year, month, 1).date()
-    return first + timedelta(days=(weekday - first.weekday()) % 7 + 7 * (n - 1))
-
-
-def _last_weekday(year, month, weekday):
-    if month == 12:
-        last = datetime(year + 1, 1, 1).date() - timedelta(days=1)
-    else:
-        last = datetime(year, month + 1, 1).date() - timedelta(days=1)
-    return last - timedelta(days=(last.weekday() - weekday) % 7)
-
-
-def _us_equity_market_holidays(year):
-    holidays = set()
-    for y in (year - 1, year, year + 1):
-        holidays.update({
-            _observed_fixed_holiday(y, 1, 1),
-            _nth_weekday(y, 1, 0, 3),       # Martin Luther King Jr. Day
-            _nth_weekday(y, 2, 0, 3),       # Presidents Day
-            _last_weekday(y, 5, 0),         # Memorial Day
-            _observed_fixed_holiday(y, 6, 19), # Juneteenth
-            _observed_fixed_holiday(y, 7, 4),  # Independence Day
-            _nth_weekday(y, 9, 0, 1),       # Labor Day
-            _nth_weekday(y, 11, 3, 4),      # Thanksgiving
-            _observed_fixed_holiday(y, 12, 25), # Christmas
-            _easter_sunday(y) - timedelta(days=2), # Good Friday
-        })
-    return holidays
-
-
-def _is_us_equity_market_day(day):
-    return day.weekday() < 5 and day not in _us_equity_market_holidays(day.year)
-
-
-def _strategy_market_tickers():
-    _, strategy = current_strategy()
-    symbols = [str(t).strip().upper() for t in strategy.get("universe", []) if str(t).strip()]
-    with engine.connect() as conn:
-        selected = conn.execute(text("SELECT ticker FROM strategy_selected_stocks ORDER BY ticker")).all()
-    return list(dict.fromkeys(["SPY"] + symbols + [str(row[0]).upper() for row in selected]))
-
-
-def _claim_daily_slot(refresh_key, slot_key):
-    # A database-backed claim prevents duplicate runs across multiple Railway replicas.
-    with engine.begin() as conn:
-        row = conn.execute(text("""INSERT INTO atlas_daily_refresh
-            (refresh_key,refresh_date,queued_count,completed_at)
-            VALUES (:key,:slot,0,NULL)
-            ON CONFLICT (refresh_key) DO UPDATE SET refresh_date=excluded.refresh_date,
-                queued_count=0,completed_at=NULL
-            WHERE atlas_daily_refresh.refresh_date <> excluded.refresh_date
-            RETURNING refresh_key"""), {"key": refresh_key, "slot": slot_key}).first()
-    return row is not None
-
-
 def _daily_recommendation_refresh():
-    """Run one full recommendation screen at 9:35 a.m. New York time per market day."""
+    """Recalculate recommendations every 10 minutes during regular U.S. market hours."""
     eastern = ZoneInfo("America/New_York")
     while True:
         try:
             now = datetime.now(eastern)
-            # Five-minute catch-up window prevents a late Railway restart at noon
-            # from being mistaken for the scheduled 9:35 a.m. refresh.
-            scheduled_window = now.hour == 9 and 35 <= now.minute < 40
-            if _is_us_equity_market_day(now.date()) and scheduled_window:
-                run_key = now.date().isoformat()
-                if _claim_daily_slot("recommendations", run_key):
+            in_session = now.weekday() < 5 and ((now.hour > 9 or (now.hour == 9 and now.minute >= 30)) and now.hour < 16)
+            if in_session and now.minute % 10 == 0:
+                run_key = now.strftime("%Y-%m-%d %H:%M")
+                claimed = False
+                with engine.begin() as conn:
+                    row = conn.execute(text("SELECT refresh_date FROM atlas_daily_refresh WHERE refresh_key='recommendations'")).first()
+                    if not row:
+                        conn.execute(text("INSERT INTO atlas_daily_refresh(refresh_key,refresh_date,queued_count,completed_at) VALUES ('recommendations',:d,0,NULL)"), {"d": run_key})
+                        claimed = True
+                    elif str(row[0]) != run_key:
+                        conn.execute(text("UPDATE atlas_daily_refresh SET refresh_date=:d,queued_count=0,completed_at=NULL WHERE refresh_key='recommendations'"), {"d": run_key})
+                        claimed = True
+                if claimed:
                     try:
-                        symbols = _strategy_market_tickers()
-                        _queue_market_data(symbols, "1y", 80)
-                        _start_market_data_worker()
-                        # SPY is the first queue priority. Give the benchmark time to
-                        # finish before scoring so the screen does not fail on stale SPY.
-                        deadline = time.time() + 240
-                        while time.time() < deadline:
-                            with engine.connect() as conn:
-                                spy = conn.execute(text("SELECT status FROM market_data_sync_queue WHERE ticker='SPY'")).first()
-                            if not spy or spy[0] in ("done", "failed"):
-                                break
-                            time.sleep(5)
-                        screen({"strategy": current_strategy()[1], "force_refresh": True})
+                        _, strategy = current_strategy()
+                        symbols = [str(t).strip().upper() for t in strategy.get("universe", []) if str(t).strip()]
+                        if symbols:
+                            _queue_market_data(symbols, "1y", 80)
+                            _start_market_data_worker()
+                            screen({"strategy": strategy, "force_refresh": True})
                         with engine.begin() as conn:
-                            conn.execute(text("UPDATE atlas_daily_refresh SET queued_count=:n,completed_at=:c WHERE refresh_key='recommendations' AND refresh_date=:d"),
-                                {"n": len(symbols), "c": datetime.now(timezone.utc).isoformat(), "d": run_key})
+                            conn.execute(text("UPDATE atlas_daily_refresh SET queued_count=:n,completed_at=:c WHERE refresh_key='recommendations' AND refresh_date=:d"), {"n": len(symbols), "c": datetime.now(timezone.utc).isoformat(), "d": run_key})
                     except Exception:
                         logging.exception("Atlas scheduled recommendation refresh failed")
             time.sleep(20)
         except Exception:
             logging.exception("Atlas recommendation scheduler loop failed")
-            time.sleep(30)
-
-
-def _intraday_price_refresh_scheduler():
-    """Refresh cached quotes every five minutes in-session without rerunning recommendations."""
-    eastern = ZoneInfo("America/New_York")
-    last_slot = None
-    while True:
-        try:
-            now = datetime.now(eastern)
-            in_regular_session = (now.hour > 9 or (now.hour == 9 and now.minute >= 40)) and now.hour < 16
-            if _is_us_equity_market_day(now.date()) and in_regular_session and now.minute % 5 == 0:
-                slot_key = now.strftime("%Y-%m-%d %H:%M")
-                if slot_key != last_slot and _claim_daily_slot("intraday_quotes", slot_key):
-                    last_slot = slot_key
-                    try:
-                        tickers = _strategy_market_tickers()
-                        quotes = _download_intraday_quotes(tickers)
-                        logging.info("Atlas price-only refresh updated %s/%s symbols at %s ET", len(quotes), len(tickers), slot_key)
-                    except Exception:
-                        logging.exception("Atlas scheduled intraday price refresh failed")
-            time.sleep(15)
-        except Exception:
-            logging.exception("Atlas intraday price scheduler loop failed")
             time.sleep(30)
 
 
@@ -1609,15 +1497,6 @@ def start_daily_recommendation_scheduler():
     )
     thread.start()
 
-
-@app.on_event("startup")
-def start_intraday_price_refresh_scheduler():
-    thread = threading.Thread(
-        target=_intraday_price_refresh_scheduler,
-        name="atlas-intraday-price-refresh-scheduler",
-        daemon=True
-    )
-    thread.start()
 
 
 
@@ -2669,7 +2548,7 @@ def backtest(payload:dict[str,Any]):
             elif lo<=pos["stop"] and hi>=pos["target"]: reason="STOP_AMBIGUOUS_BAR"; exit_px=pos["stop"]
             elif lo<=pos["stop"]: reason="STOP"; exit_px=pos["stop"]
             elif hi>=pos["target"]: reason="TARGET"; exit_px=pos["target"]
-            elif (i-pos["entry_i"])>=horizon: reason="TIME_EXIT"
+            elif (i-pos["entry_i"])>=horizon and not bool(payload.get("hold_until_exit",False)): reason="TIME_EXIT"
             if reason:
                 proceeds=pos["shares"]*exit_px; cost=pos["shares"]*pos["entry"]
                 cash+=proceeds; pnl=proceeds-cost
@@ -2691,7 +2570,7 @@ def backtest(payload:dict[str,Any]):
             chosen=[t for t,_ in candidates[:max_positions]]
             # Exit names no longer selected only when horizon/stop/target has not already exited.
             for ticker,pos in list(positions.items()):
-                if ticker not in chosen and (i-pos["entry_i"])>=min_hold_days:
+                if not bool(payload.get("hold_until_exit",False)) and ticker not in chosen and (i-pos["entry_i"])>=min_hold_days:
                     px=float(close.loc[day,ticker]); cash+=pos["shares"]*px
                     pnl=pos["shares"]*(px-pos["entry"]); closed.append(pnl)
                     trade_log.append({"date":str(day.date()),"ticker":ticker,"action":"SELL","shares":pos["shares"],"price":round(px,4),"reason":"REBALANCE","realized_pnl":round(pnl,2),"entry_price":round(pos["entry"],4),"return_pct":round((px/pos["entry"]-1)*100,2),"holding_days":i-pos["entry_i"]})
@@ -2777,6 +2656,108 @@ def backtest(payload:dict[str,Any]):
         "settings_used":{"scoring_model":scoring_model,"primary_count":max_positions,"max_loss_pct":strategy["max_loss_pct"],"single_stock_cap_pct":20,"horizon_days":horizon,"stop_atr":stop_atr,"target_r":target_r,"rebalance_days":rebalance_days,"min_score":min_score_override,"min_hold_days":min_hold_days,"weights":weights,"regime_filter":regime_filter,"adaptive_sizing":adaptive_sizing,"universe_size":len(tickers)},
         "warnings":warnings+["Historical signals use price-only factor proxies. Quality and valuation cannot be reconstructed point-in-time from the available feed.","Daily OHLC simulation uses conservative stop-first handling when stop and target are both touched in one session.","No commissions, slippage, taxes, or dividend cash flows are included. Historical price adjustment behavior depends on the cached Yahoo Finance series."],
         "data_status":"cached_daily_history","as_of":datetime.now(timezone.utc).isoformat()}
+
+
+@app.post("/api/backtest/optimizer")
+def backtest_optimizer(payload:dict[str,Any]):
+    """Unified two-month optimizer: 24 months of consecutive 2-month windows,
+    fixed score threshold >=60, stop/target grid and factor-weight profiles.
+    Positions remain open until stop/target or the window closes."""
+    import pandas as pd
+    base=dict(payload)
+    try:
+        strategy=StrategyPayload(**base.get("strategy",{})).model_dump()
+    except Exception as e:
+        raise HTTPException(422,str(e))
+    strategy["min_score"]=60
+    capital=float(base.get("starting_capital",5000))
+    benchmark=str(base.get("benchmark","SPY")).upper()
+    if benchmark not in {"SPY","QQQ","NONE"}: raise HTTPException(422,"Benchmark must be SPY, QQQ, or none.")
+    # Six deterministic, interpretable weight vectors; each sums to 100.
+    profiles=[
+      {"momentum":30,"relative_strength":25,"trend_quality":20,"risk":10,"liquidity":5,"volume_confirmation":10},
+      {"momentum":20,"relative_strength":20,"trend_quality":20,"risk":20,"liquidity":10,"volume_confirmation":10},
+      {"momentum":25,"relative_strength":30,"trend_quality":15,"risk":15,"liquidity":5,"volume_confirmation":10},
+      {"momentum":20,"relative_strength":15,"trend_quality":30,"risk":15,"liquidity":10,"volume_confirmation":10},
+      {"momentum":15,"relative_strength":20,"trend_quality":15,"risk":30,"liquidity":10,"volume_confirmation":10},
+      {"momentum":20,"relative_strength":20,"trend_quality":20,"risk":10,"liquidity":15,"volume_confirmation":15},
+    ]
+    stops=[1.0,1.5,2.0]
+    targets=[1.5,2.0,2.5,3.0]
+    # Twelve adjacent two-calendar-month windows cover approximately 24 months.
+    syms=list(dict.fromkeys(strategy["universe"][:100]+([] if benchmark=="NONE" else [benchmark])))
+    histories,status=fetch_market_histories(syms,period="3y",min_observations=100)
+    valid=[t for t in strategy["universe"][:100] if t in histories and histories[t] is not None and len(histories[t])>=100]
+    if len(valid)<2: raise HTTPException(502,"Insufficient cached history for the optimizer. Refresh market data and retry.")
+    common=sorted(set.intersection(*[set(histories[t].index) for t in valid]))
+    if benchmark!="NONE":
+        if benchmark not in histories: raise HTTPException(502,"Benchmark history is unavailable.")
+        common=sorted(set(common).intersection(set(histories[benchmark].index)))
+    if len(common)<500: raise HTTPException(502,"The available history does not cover two years plus indicator warm-up.")
+    last=pd.Timestamp(common[-1]).normalize()
+    def on_or_after(day): return next((d for d in common if pd.Timestamp(d).normalize()>=pd.Timestamp(day).normalize()),None)
+    def on_or_before(day): return next((d for d in reversed(common) if pd.Timestamp(d).normalize()<=pd.Timestamp(day).normalize()),None)
+    windows=[]
+    for n in range(12,0,-1):
+        start=last-pd.DateOffset(months=n*2)
+        end=start+pd.DateOffset(months=2)-pd.Timedelta(days=1)
+        a=on_or_after(start); b=on_or_before(min(end,last))
+        if a is not None and b is not None and a<b:
+            windows.append({"window":len(windows)+1,"start":str(pd.Timestamp(a).date()),"end":str(pd.Timestamp(b).date())})
+    if len(windows)<8: raise HTTPException(502,"Fewer than eight complete two-month windows are available.")
+    results=[]
+    for wi,w in enumerate(windows):
+      for pi,weights in enumerate(profiles,1):
+       for st in stops:
+        for tg in targets:
+         run={**base,"strategy":strategy,"period":"3y","benchmark":benchmark,"starting_capital":capital,
+              "simulation_start":w["start"],"simulation_end":w["end"],"scoring_model":"v2",
+              "v2_weights":weights,"min_score":60,"stop_atr":st,"target_r":tg,
+              "rebalance_days":5,"min_hold_days":0,"hold_until_exit":True}
+         try:
+          r=backtest(run)
+          spy=(r.get("benchmark_result") or {}).get("buy_hold_return_pct")
+          reasons=(r.get("diagnostics") or {}).get("by_exit_reason",[])
+          reason_counts={x.get("reason"):x.get("trades",0) for x in reasons}
+          results.append({**w,"profile_id":pi,"weights":weights,"stop_atr":st,"target_r":tg,
+            "return_pct":r["total_return_pct"],"max_drawdown_pct":r["max_drawdown_pct"],
+            "win_rate_pct":r["win_rate_pct"],"profit_factor":r["profit_factor"],
+            "sharpe":r["sharpe"],"closed_trades":r["closed_trades"],"spy_return_pct":spy,
+            "excess_vs_spy_pp":round(r["total_return_pct"]-(spy or 0),2),"exit_reasons":reason_counts})
+         except HTTPException as e:
+          results.append({**w,"profile_id":pi,"weights":weights,"stop_atr":st,"target_r":tg,"error":str(e.detail)})
+    good=[x for x in results if "error" not in x]
+    # Rank each complete parameter set by average window excess, consistency,
+    # drawdown and worst window. A separate final four windows are held out.
+    split=max(1,int(len(windows)*0.67))
+    grouped=[]
+    for pi,weights in enumerate(profiles,1):
+      for st in stops:
+       for tg in targets:
+        rows=[x for x in good if x["profile_id"]==pi and x["stop_atr"]==st and x["target_r"]==tg]
+        train=[x for x in rows if x["window"]<=split]; hold=[x for x in rows if x["window"]>split]
+        if not train: continue
+        ex=[x["excess_vs_spy_pp"] for x in train]
+        avg=sum(ex)/len(ex); beat=sum(v>0 for v in ex)/len(ex)
+        worst=min(ex)
+        avgdd=sum(abs(x["max_drawdown_pct"]) for x in train)/len(train)
+        objective=avg+8*(beat-.5)+.15*worst-.12*avgdd
+        hx=[x["excess_vs_spy_pp"] for x in hold]
+        grouped.append({"profile_id":pi,"weights":weights,"stop_atr":st,"target_r":tg,
+          "training_windows":len(train),"training_avg_excess_pp":round(avg,2),
+          "training_beat_spy_pct":round(beat*100,1),"training_worst_excess_pp":round(worst,2),
+          "training_avg_drawdown_pct":round(avgdd,2),"holdout_windows":len(hold),
+          "holdout_avg_excess_pp":round(sum(hx)/len(hx),2) if hx else None,
+          "holdout_beat_spy_pct":round(sum(v>0 for v in hx)/len(hx)*100,1) if hx else None,
+          "selection_score":round(objective,3)})
+    ranked=sorted(grouped,key=lambda x:x["selection_score"],reverse=True)
+    best=ranked[0] if ranked else None
+    return {"study":"unified_two_month_optimizer","data_start":str(pd.Timestamp(common[0]).date()),"data_end":str(last.date()),
+      "window_count":len(windows),"windows":windows,"profiles_tested":len(profiles),"stop_values":stops,"target_values":targets,
+      "minimum_score":60,"simulation_count":len(results),"valid_simulations":len(good),"training_windows":split,
+      "holdout_windows":len(windows)-split,"best":best,"rankings":ranked[:20],"results":good,
+      "methodology":"All eligible entries require a V2 score of at least 60. Signals use prior-session data and enter at the next close. Positions are not sold for rebalance or time expiry; they remain open until the ATR stop, R-multiple target, or final session of that two-month test window. Stop is checked first if both stop and target are touched in one daily bar. The first 67% of chronological windows rank settings; the final 33% are untouched validation.",
+      "warnings":list(status.get("warnings",[]))+["Six fixed factor-weight profiles, three ATR stop distances and four profit-target multiples were tested.","Each window starts with the same starting capital; windows are separate simulations, not one compounded portfolio.","Price-derived factors only; no point-in-time fundamentals, commissions, slippage, taxes or dividend cash flows. Results are historical diagnostics, not forecasts."]}
 
 
 @app.post("/api/backtest/rolling-study")

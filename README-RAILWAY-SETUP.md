@@ -193,11 +193,14 @@ The six V2 price-derived factors are momentum, relative strength, trend quality,
 ## Asynchronous Factor Weight Sweep
 The factor weight sweep now starts as a background job and immediately returns a job ID. The frontend polls `GET /api/backtest/weight-sweep/{job_id}` every two seconds and displays completed simulations. Job state is held in process memory; a Railway restart or redeploy will interrupt an active run, and jobs are not durable across restarts. Run one sweep at a time.
 
+## Unified Two-Month Strategy Optimizer
 
-## Recommendation and intraday refresh schedule
-
-- Atlas runs one full recommendations screen per U.S. equity market day at **9:35 a.m. America/New_York** (8:35 a.m. Central during standard time; 8:35 a.m. Central during daylight time as well because Eastern is one hour ahead). The scheduler uses a five-minute catch-up window, 9:35–9:39 a.m. Eastern, so a later Railway restart does not trigger a misleading late-morning run.
-- The full screen queues SPY first and waits briefly for its history job before scoring.
-- During regular market hours, Atlas refreshes cached 5-minute quotes every five minutes. These price-only updates do **not** rerun recommendations or recalculate the full screen.
-- Weekends and recognized U.S. equity-market holidays are skipped.
-- Scheduler claims are stored in the database to reduce duplicate runs across Railway replicas.
+The Backtesting area now uses one optimizer endpoint: `POST /api/backtest/optimizer`.
+It evaluates 12 consecutive two-calendar-month windows across approximately the latest
+24 months, requires a V2 entry score of at least 60, and varies six fixed factor-weight
+profiles, three ATR stop distances (1.0 / 1.5 / 2.0), and four profit targets (1.5R / 2R /
+2.5R / 3R). Positions remain open until a stop or target is reached, or the test window
+ends. The stop is assumed to execute first when both levels are touched in one daily bar.
+The first 67% of windows rank parameter sets; the final 33% are reported as holdout
+validation. This is a historical research tool, not a forecast or an automatic strategy
+change; running it does not overwrite saved strategy settings.
