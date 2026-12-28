@@ -2658,8 +2658,10 @@ def backtest(payload:dict[str,Any]):
         "data_status":"cached_daily_history","as_of":datetime.now(timezone.utc).isoformat()}
 
 
-@app.post("/api/backtest/optimizer")
-def backtest_optimizer(payload:dict[str,Any]):
+_OPTIMIZER_JOBS: dict[str, dict[str, Any]] = {}
+_OPTIMIZER_LOCK = threading.Lock()
+
+def _compute_backtest_optimizer(payload:dict[str,Any], job_id:str|None=None):
     """Unified two-month optimizer: 24 months of consecutive 2-month windows,
     fixed score threshold >=60, stop/target grid and factor-weight profiles.
     Positions remain open until stop/target or the window closes."""
@@ -2706,6 +2708,12 @@ def backtest_optimizer(payload:dict[str,Any]):
             windows.append({"window":len(windows)+1,"start":str(pd.Timestamp(a).date()),"end":str(pd.Timestamp(b).date())})
     if len(windows)<8: raise HTTPException(502,"Fewer than eight complete two-month windows are available.")
     results=[]
+    total_runs=len(windows)*len(profiles)*len(stops)*len(targets)
+    completed_runs=0
+    if job_id:
+        with _OPTIMIZER_LOCK:
+            job=_OPTIMIZER_JOBS.get(job_id)
+            if job: job.update({"status":"running","progress":0,"total":total_runs,"message":"Preparing historical price windows…","window_count":len(windows),"simulations_total":total_runs})
     for wi,w in enumerate(windows):
       for pi,weights in enumerate(profiles,1):
        for st in stops:
@@ -2726,6 +2734,11 @@ def backtest_optimizer(payload:dict[str,Any]):
             "excess_vs_spy_pp":round(r["total_return_pct"]-(spy or 0),2),"exit_reasons":reason_counts})
          except HTTPException as e:
           results.append({**w,"profile_id":pi,"weights":weights,"stop_atr":st,"target_r":tg,"error":str(e.detail)})
+         completed_runs += 1
+         if job_id and (completed_runs % 3 == 0 or completed_runs == total_runs):
+          with _OPTIMIZER_LOCK:
+           job=_OPTIMIZER_JOBS.get(job_id)
+           if job: job.update({"status":"running","progress":completed_runs,"total":total_runs,"percent":round(completed_runs/total_runs*100,1),"current_window":wi+1,"current_profile":pi,"message":f"Testing window {wi+1}/{len(windows)} · profile {pi}/{len(profiles)} · stop {st} ATR · target {tg}R"})
     good=[x for x in results if "error" not in x]
     # Rank each complete parameter set by average window excess, consistency,
     # drawdown and worst window. A separate final four windows are held out.
@@ -2758,6 +2771,36 @@ def backtest_optimizer(payload:dict[str,Any]):
       "holdout_windows":len(windows)-split,"best":best,"rankings":ranked[:20],"results":good,
       "methodology":"All eligible entries require a V2 score of at least 60. Signals use prior-session data and enter at the next close. Positions are not sold for rebalance or time expiry; they remain open until the ATR stop, R-multiple target, or final session of that two-month test window. Stop is checked first if both stop and target are touched in one daily bar. The first 67% of chronological windows rank settings; the final 33% are untouched validation.",
       "warnings":list(status.get("warnings",[]))+["Six fixed factor-weight profiles, three ATR stop distances and four profit-target multiples were tested.","Each window starts with the same starting capital; windows are separate simulations, not one compounded portfolio.","Price-derived factors only; no point-in-time fundamentals, commissions, slippage, taxes or dividend cash flows. Results are historical diagnostics, not forecasts."]}
+
+
+def _optimizer_worker(job_id:str, payload:dict[str,Any]):
+    try:
+        result=_compute_backtest_optimizer(payload, job_id)
+        with _OPTIMIZER_LOCK:
+            job=_OPTIMIZER_JOBS.get(job_id)
+            if job: job.update({"status":"completed","progress":job.get("total",0),"percent":100,"message":"Optimizer complete.","result":result,"completed_at":datetime.now(timezone.utc).isoformat()})
+    except Exception as exc:
+        logging.exception("Unified optimizer job %s failed",job_id)
+        with _OPTIMIZER_LOCK:
+            job=_OPTIMIZER_JOBS.get(job_id)
+            if job: job.update({"status":"failed","error":str(exc)[:1200],"message":"Optimizer failed.","completed_at":datetime.now(timezone.utc).isoformat()})
+
+
+@app.post("/api/backtest/optimizer")
+def start_backtest_optimizer(payload:dict[str,Any], background_tasks:BackgroundTasks):
+    job_id=str(uuid.uuid4())
+    with _OPTIMIZER_LOCK:
+        _OPTIMIZER_JOBS[job_id]={"job_id":job_id,"status":"queued","progress":0,"total":864,"percent":0,"message":"Queued unified two-month optimizer."}
+    background_tasks.add_task(_optimizer_worker,job_id,dict(payload))
+    return {"job_id":job_id,"status":"queued","progress":0,"total":864,"percent":0,"message":"Unified two-month optimizer queued."}
+
+
+@app.get("/api/backtest/optimizer/{job_id}")
+def get_backtest_optimizer(job_id:str):
+    with _OPTIMIZER_LOCK:
+        job=_OPTIMIZER_JOBS.get(job_id)
+        if job is None: raise HTTPException(404,"Optimizer job not found. It may have expired after a server restart.")
+        return dict(job)
 
 
 @app.post("/api/backtest/rolling-study")
