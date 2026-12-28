@@ -632,7 +632,7 @@ def _download_yahoo_batch(tickers, period):
 
 
 def _download_intraday_quotes(tickers):
-    """Fetch the latest available 15-minute bar for the requested symbols."""
+    """Fetch the latest available 5-minute bar for the requested symbols."""
     import pandas as pd
     symbols = list(dict.fromkeys(tickers))
     if not symbols:
@@ -641,7 +641,7 @@ def _download_intraday_quotes(tickers):
     logger = logging.getLogger("yfinance")
     logger.addHandler(capture)
     try:
-        raw = yf.download(tickers=symbols, period="5d", interval="15m",
+        raw = yf.download(tickers=symbols, period="5d", interval="5m",
                           prepost=True, auto_adjust=False, progress=False,
                           threads=False, timeout=35, group_by="ticker",
                           multi_level_index=True)
@@ -677,7 +677,7 @@ def _download_intraday_quotes(tickers):
     if quotes:
         fetched = datetime.now(timezone.utc).isoformat()
         rows = [{"ticker": t, "price": q["price"], "stamp": q["timestamp"],
-                 "fetched": fetched, "interval": "15m"} for t, q in quotes.items()]
+                 "fetched": fetched, "interval": "5m"} for t, q in quotes.items()]
         with engine.begin() as conn:
             conn.execute(text("""INSERT INTO market_quote_cache
                 (ticker,price,quote_timestamp,fetched_at,interval)
@@ -1415,12 +1415,12 @@ def refresh_status():
             "prices_refresh_detail": price_row[2] if price_row else None,
             "last_refresh_attempt_at": price_row[0] if price_row and price_row[0] else None,
             "latest_daily_price_date": daily,
-            "recommendation_schedule": "Every 10 minutes during U.S. market hours"}
+            "recommendation_schedule": "Once per U.S. equity market day at 9:35 a.m. America/New_York; price-only quotes refresh every 5 minutes during regular market hours"}
 
 
 @app.post("/api/market-data/refresh-prices")
 def refresh_prices(payload: dict[str, Any]):
-    """Fast price-only refresh: one batched intraday request, no history queue or screening."""
+    """Fast price-only refresh: one batched 5-minute quote request, no screening."""
     raw = payload.get("tickers") or []
     if not isinstance(raw, list):
         raise HTTPException(422, "Tickers must be a list.")
@@ -1441,7 +1441,7 @@ def refresh_prices(payload: dict[str, Any]):
                     status=excluded.status,detail=excluded.detail"""), {"at": now, "detail": detail})
             return {"requested": len(tickers), "updated": 0, "failed": tickers,
                     "completed_at": now, "status": "no_new_data", "detail": detail}
-        detail = f"Updated {len(quotes)} of {len(tickers)} requested symbols using the latest available 15-minute bars."
+        detail = f"Updated {len(quotes)} of {len(tickers)} requested symbols using the latest available 5-minute bars."
         with engine.begin() as conn:
             conn.execute(text("""INSERT INTO atlas_refresh_log(refresh_key,completed_at,status,detail)
                 VALUES ('manual_prices',:at,'success',:detail)
@@ -1458,39 +1458,145 @@ def refresh_prices(payload: dict[str, Any]):
         raise HTTPException(503, f"Price-only refresh failed: {exc}")
 
 
+def _observed_fixed_holiday(year, month, day):
+    holiday = datetime(year, month, day).date()
+    if holiday.weekday() == 5:
+        return holiday - timedelta(days=1)
+    if holiday.weekday() == 6:
+        return holiday + timedelta(days=1)
+    return holiday
+
+
+def _easter_sunday(year):
+    # Gregorian computus; used to identify Good Friday market closures.
+    a = year % 19
+    b, c = divmod(year, 100)
+    d, e = divmod(b, 4)
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return datetime(year, month, day).date()
+
+
+def _nth_weekday(year, month, weekday, n):
+    first = datetime(year, month, 1).date()
+    return first + timedelta(days=(weekday - first.weekday()) % 7 + 7 * (n - 1))
+
+
+def _last_weekday(year, month, weekday):
+    if month == 12:
+        last = datetime(year + 1, 1, 1).date() - timedelta(days=1)
+    else:
+        last = datetime(year, month + 1, 1).date() - timedelta(days=1)
+    return last - timedelta(days=(last.weekday() - weekday) % 7)
+
+
+def _us_equity_market_holidays(year):
+    holidays = set()
+    for y in (year - 1, year, year + 1):
+        holidays.update({
+            _observed_fixed_holiday(y, 1, 1),
+            _nth_weekday(y, 1, 0, 3),       # Martin Luther King Jr. Day
+            _nth_weekday(y, 2, 0, 3),       # Presidents Day
+            _last_weekday(y, 5, 0),         # Memorial Day
+            _observed_fixed_holiday(y, 6, 19), # Juneteenth
+            _observed_fixed_holiday(y, 7, 4),  # Independence Day
+            _nth_weekday(y, 9, 0, 1),       # Labor Day
+            _nth_weekday(y, 11, 3, 4),      # Thanksgiving
+            _observed_fixed_holiday(y, 12, 25), # Christmas
+            _easter_sunday(y) - timedelta(days=2), # Good Friday
+        })
+    return holidays
+
+
+def _is_us_equity_market_day(day):
+    return day.weekday() < 5 and day not in _us_equity_market_holidays(day.year)
+
+
+def _strategy_market_tickers():
+    _, strategy = current_strategy()
+    symbols = [str(t).strip().upper() for t in strategy.get("universe", []) if str(t).strip()]
+    with engine.connect() as conn:
+        selected = conn.execute(text("SELECT ticker FROM strategy_selected_stocks ORDER BY ticker")).all()
+    return list(dict.fromkeys(["SPY"] + symbols + [str(row[0]).upper() for row in selected]))
+
+
+def _claim_daily_slot(refresh_key, slot_key):
+    # A database-backed claim prevents duplicate runs across multiple Railway replicas.
+    with engine.begin() as conn:
+        row = conn.execute(text("""INSERT INTO atlas_daily_refresh
+            (refresh_key,refresh_date,queued_count,completed_at)
+            VALUES (:key,:slot,0,NULL)
+            ON CONFLICT (refresh_key) DO UPDATE SET refresh_date=excluded.refresh_date,
+                queued_count=0,completed_at=NULL
+            WHERE atlas_daily_refresh.refresh_date <> excluded.refresh_date
+            RETURNING refresh_key"""), {"key": refresh_key, "slot": slot_key}).first()
+    return row is not None
+
+
 def _daily_recommendation_refresh():
-    """Recalculate recommendations every 10 minutes during regular U.S. market hours."""
+    """Run one full recommendation screen at 9:35 a.m. New York time per market day."""
     eastern = ZoneInfo("America/New_York")
     while True:
         try:
             now = datetime.now(eastern)
-            in_session = now.weekday() < 5 and ((now.hour > 9 or (now.hour == 9 and now.minute >= 30)) and now.hour < 16)
-            if in_session and now.minute % 10 == 0:
-                run_key = now.strftime("%Y-%m-%d %H:%M")
-                claimed = False
-                with engine.begin() as conn:
-                    row = conn.execute(text("SELECT refresh_date FROM atlas_daily_refresh WHERE refresh_key='recommendations'")).first()
-                    if not row:
-                        conn.execute(text("INSERT INTO atlas_daily_refresh(refresh_key,refresh_date,queued_count,completed_at) VALUES ('recommendations',:d,0,NULL)"), {"d": run_key})
-                        claimed = True
-                    elif str(row[0]) != run_key:
-                        conn.execute(text("UPDATE atlas_daily_refresh SET refresh_date=:d,queued_count=0,completed_at=NULL WHERE refresh_key='recommendations'"), {"d": run_key})
-                        claimed = True
-                if claimed:
+            # Five-minute catch-up window prevents a late Railway restart at noon
+            # from being mistaken for the scheduled 9:35 a.m. refresh.
+            scheduled_window = now.hour == 9 and 35 <= now.minute < 40
+            if _is_us_equity_market_day(now.date()) and scheduled_window:
+                run_key = now.date().isoformat()
+                if _claim_daily_slot("recommendations", run_key):
                     try:
-                        _, strategy = current_strategy()
-                        symbols = [str(t).strip().upper() for t in strategy.get("universe", []) if str(t).strip()]
-                        if symbols:
-                            _queue_market_data(symbols, "1y", 80)
-                            _start_market_data_worker()
-                            screen({"strategy": strategy, "force_refresh": True})
+                        symbols = _strategy_market_tickers()
+                        _queue_market_data(symbols, "1y", 80)
+                        _start_market_data_worker()
+                        # SPY is the first queue priority. Give the benchmark time to
+                        # finish before scoring so the screen does not fail on stale SPY.
+                        deadline = time.time() + 240
+                        while time.time() < deadline:
+                            with engine.connect() as conn:
+                                spy = conn.execute(text("SELECT status FROM market_data_sync_queue WHERE ticker='SPY'")).first()
+                            if not spy or spy[0] in ("done", "failed"):
+                                break
+                            time.sleep(5)
+                        screen({"strategy": current_strategy()[1], "force_refresh": True})
                         with engine.begin() as conn:
-                            conn.execute(text("UPDATE atlas_daily_refresh SET queued_count=:n,completed_at=:c WHERE refresh_key='recommendations' AND refresh_date=:d"), {"n": len(symbols), "c": datetime.now(timezone.utc).isoformat(), "d": run_key})
+                            conn.execute(text("UPDATE atlas_daily_refresh SET queued_count=:n,completed_at=:c WHERE refresh_key='recommendations' AND refresh_date=:d"),
+                                {"n": len(symbols), "c": datetime.now(timezone.utc).isoformat(), "d": run_key})
                     except Exception:
                         logging.exception("Atlas scheduled recommendation refresh failed")
             time.sleep(20)
         except Exception:
             logging.exception("Atlas recommendation scheduler loop failed")
+            time.sleep(30)
+
+
+def _intraday_price_refresh_scheduler():
+    """Refresh cached quotes every five minutes in-session without rerunning recommendations."""
+    eastern = ZoneInfo("America/New_York")
+    last_slot = None
+    while True:
+        try:
+            now = datetime.now(eastern)
+            in_regular_session = (now.hour > 9 or (now.hour == 9 and now.minute >= 40)) and now.hour < 16
+            if _is_us_equity_market_day(now.date()) and in_regular_session and now.minute % 5 == 0:
+                slot_key = now.strftime("%Y-%m-%d %H:%M")
+                if slot_key != last_slot and _claim_daily_slot("intraday_quotes", slot_key):
+                    last_slot = slot_key
+                    try:
+                        tickers = _strategy_market_tickers()
+                        quotes = _download_intraday_quotes(tickers)
+                        logging.info("Atlas price-only refresh updated %s/%s symbols at %s ET", len(quotes), len(tickers), slot_key)
+                    except Exception:
+                        logging.exception("Atlas scheduled intraday price refresh failed")
+            time.sleep(15)
+        except Exception:
+            logging.exception("Atlas intraday price scheduler loop failed")
             time.sleep(30)
 
 
@@ -1503,6 +1609,15 @@ def start_daily_recommendation_scheduler():
     )
     thread.start()
 
+
+@app.on_event("startup")
+def start_intraday_price_refresh_scheduler():
+    thread = threading.Thread(
+        target=_intraday_price_refresh_scheduler,
+        name="atlas-intraday-price-refresh-scheduler",
+        daemon=True
+    )
+    thread.start()
 
 
 
