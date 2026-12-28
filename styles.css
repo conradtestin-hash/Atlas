@@ -1604,3 +1604,57 @@ body {
     padding-top: 18px !important;
   }
 }
+
+
+/* Experiment comparison tables: preserve all metrics on narrow iPhone screens. */
+.experimentTable {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+}
+.experimentTable table {
+  min-width: 760px;
+  width: max-content;
+}
+.experimentTable th,
+.experimentTable td {
+  white-space: nowrap;
+}
+@media (max-width: 640px) {
+  .experimentTable {
+    margin-right: -2px;
+    padding-bottom: 8px;
+  }
+  .experimentTable table {
+    min-width: 760px;
+  }
+}
+
+.progressTrack{height:8px;background:rgba(140,160,180,.18);border-radius:99px;overflow:hidden;margin:10px 0 6px}.progressFill{height:100%;background:var(--accent,#25c6b7);border-radius:99px;transition:width .25s ease}
+
+/* Factor sweep cards are designed to fit iPhone widths without horizontal scrolling. */
+.weightSweepSummary{display:grid;gap:4px;padding:12px 13px;margin:14px 0;border:1px solid #2b3b48;border-radius:9px;background:#101c27;color:#dce7ee;font-size:11px}
+.weightSweepSummary span{color:#8496a8;font-size:9px;line-height:1.5}
+.weightProfileList{display:grid;gap:10px;margin-top:12px}
+.weightProfileCard{min-width:0;border:1px solid #263543;border-radius:10px;background:#0b141e;padding:12px}
+.weightProfileTop{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:11px;color:#e2eaf0}
+.validationPass,.validationFail{font-size:8px;font-weight:700;letter-spacing:.5px;padding:5px 7px;border-radius:5px;white-space:nowrap}
+.validationPass{color:#69d6b1;background:#153329;border:1px solid #285642}
+.validationFail{color:#d4a39b;background:#2a201f;border:1px solid #5a3935}
+.weightVector{display:grid;gap:4px;margin-top:10px;padding:9px;background:#111e29;border-radius:7px}
+.weightVector small,.weightProfileMetrics small{font-size:8px;letter-spacing:.6px;color:#7e91a4}
+.weightVector b{font-size:11px;color:#cbd8e2;overflow-wrap:anywhere;line-height:1.4}
+.weightProfileMetrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 8px;margin-top:11px}
+.weightProfileMetrics>div{display:grid;gap:3px;min-width:0}
+.weightProfileMetrics b{font-size:12px;color:#e3ebf1;overflow-wrap:anywhere}
+.weightProfileMetrics span{font-size:8px;color:#8293a4;line-height:1.4}
+@media(max-width:640px){.weightProfileCard{padding:10px}.weightProfileMetrics{gap:9px 6px}.weightProfileMetrics b{font-size:11px}.weightProfileTop{align-items:flex-start}}
+.walkForwardPanel{border:1px solid #2b3b48;background:#101b26;border-radius:9px;padding:12px;margin:14px 0}
+.walkForwardPanel>b{font-size:11px;color:#dce7ee}
+.walkForwardStats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:12px}
+.walkForwardStats span{display:grid;gap:4px}
+.walkForwardStats small{font-size:8px;letter-spacing:.5px;color:#8092a4}
+.walkForwardStats strong{font-size:13px;color:#e3ebf1}
+.walkForwardPanel p{font-size:9px;color:#8496a8;line-height:1.5;margin:11px 0 0}

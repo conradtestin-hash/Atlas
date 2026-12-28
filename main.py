@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from typing import Any
 
 import yfinance as yf
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import create_engine, text, inspect
@@ -109,6 +109,10 @@ _MARKET_DATA_REQUEST_INTERVAL_SECONDS = float(os.getenv("YF_BATCH_REQUEST_INTERV
 _MARKET_DATA_BATCH_SIZE = max(1, min(20, int(os.getenv("YF_BATCH_SIZE", "5"))))
 _YAHOO_RATE_LIMIT_COOLDOWN_SECONDS = max(60, int(os.getenv("YF_RATE_LIMIT_COOLDOWN_SECONDS", "300")))
 _LAST_YAHOO_REQUEST_MONOTONIC = 0.0
+
+def _market_date_today():
+    """Return the current U.S. equity-market calendar date (not the Railway UTC date)."""
+    return datetime.now(ZoneInfo("America/New_York")).date()
 
 class StrategyPayload(BaseModel):
     name: str = Field(min_length=2, max_length=80)
@@ -569,7 +573,9 @@ def _claim_market_data_batch(batch_size=None):
             WHERE ticker IN (
                 SELECT ticker FROM market_data_sync_queue
                 WHERE status='pending'
-                ORDER BY CASE WHEN ticker IN (SELECT ticker FROM strategy_selected_stocks) THEN 0 ELSE 1 END,
+                ORDER BY CASE WHEN ticker='SPY' THEN 0
+                              WHEN ticker IN (SELECT ticker FROM strategy_selected_stocks) THEN 1
+                              ELSE 2 END,
                          requested_at,ticker LIMIT :limit
             )
             RETURNING ticker,period,min_observations,attempts"""),
@@ -584,7 +590,7 @@ def _download_yahoo_batch(tickers, period):
     cached = _load_cached_histories(symbols)
     min_needed = 170 if period == "2y" else 80
     days_requested = 730 if period == "2y" else 365
-    today = pd.Timestamp.now().normalize()
+    today = pd.Timestamp(_market_date_today())
     cutoff = today - pd.Timedelta(days=days_requested - 10)
     incremental = all(
         ticker in cached and len(cached[ticker]) >= min_needed
@@ -750,7 +756,7 @@ def _download_one_yahoo_symbol(ticker, period):
     import pandas as pd
     cached = _load_cached_histories([ticker]).get(ticker)
     min_needed = 170 if period == "2y" else 80
-    today = pd.Timestamp.now().normalize()
+    today = pd.Timestamp(_market_date_today())
     days_requested = 730 if period == "2y" else 365
     coverage_cutoff = today - pd.Timedelta(days=days_requested - 10)
     use_incremental = (cached is not None and len(cached) >= min_needed
@@ -931,7 +937,7 @@ def _start_market_data_worker():
 
 def _history_is_stale(index, today=None):
     import pandas as pd
-    today = today or pd.Timestamp.now().normalize()
+    today = today or pd.Timestamp(_market_date_today())
     if index is None or len(index) == 0:
         return True
     age_days = max(0, int((today - pd.Timestamp(index.max()).normalize()).days))
@@ -950,8 +956,8 @@ def fetch_market_histories(tickers, period="1y", min_observations=80):
     symbols = list(dict.fromkeys(str(x).upper() for x in tickers if x))
     histories = _load_cached_histories(symbols)
     days_requested = 730 if period == "2y" else 365
-    cutoff = pd.Timestamp.now().normalize() - pd.Timedelta(days=days_requested - 10)
-    today = pd.Timestamp.now().normalize()
+    cutoff = pd.Timestamp(_market_date_today()) - pd.Timedelta(days=days_requested - 10)
+    today = pd.Timestamp(_market_date_today())
     needs_refresh = []
     for ticker in symbols:
         hist = histories.get(ticker)
@@ -2400,43 +2406,632 @@ def optimize_strategy(payload: dict[str, Any]):
         "data_warnings":data_status["warnings"],"as_of":datetime.now(timezone.utc).isoformat()}
 
 
+
 @app.post("/api/backtest")
 def backtest(payload:dict[str,Any]):
+    """Portfolio-level historical simulation using point-in-time price-only factors.
+
+    Signals are formed after each daily close and executed at the next available
+    close. Stops/targets are checked against daily OHLC; when both are touched
+    on one bar, the conservative stop-first assumption is used.
+    """
     try:
         strategy=StrategyPayload(**payload.get("strategy",{})).model_dump()
-    except Exception as e: raise HTTPException(422,str(e))
-    # Basic historical momentum proxy: intentionally avoids pretending this is a full stop/target trade simulator.
+    except Exception as e:
+        raise HTTPException(422,str(e))
+    period=str(payload.get("period","2y")).lower()
+    if period not in {"1y","2y","3y","5y"}:
+        raise HTTPException(422,"Period must be 1y, 2y, 3y, or 5y.")
+    benchmark=str(payload.get("benchmark","SPY")).upper()
+    if benchmark not in {"SPY","QQQ","NONE"}:
+        raise HTTPException(422,"Benchmark must be SPY, QQQ, or none.")
+    capital=float(payload.get("starting_capital",5000))
+    stop_atr=float(payload.get("stop_atr",1.5))
+    target_r=float(payload.get("target_r",2.0))
+    rebalance_days=int(payload.get("rebalance_days",5))
+    min_score_override=float(payload.get("min_score",strategy["min_score"]))
+    min_hold_days=int(payload.get("min_hold_days",0))
+    if not (0.5<=stop_atr<=5 and 0.5<=target_r<=5 and 1<=rebalance_days<=30 and 0<=min_hold_days<=60):
+        raise HTTPException(422,"Experiment parameters are outside supported ranges.")
+    if not math.isfinite(capital) or capital<100 or capital>100000000:
+        raise HTTPException(422,"Starting capital must be between $100 and $100,000,000.")
     tickers=strategy["universe"][:100]
-    returns=[]; equity=[1.0]; warnings=[]
-    histories, data_status = fetch_market_histories(tickers, period="2y", min_observations=100)
-    warnings.extend(data_status["warnings"])
-    for ticker in tickers:
-        try:
-            hist = histories.get(ticker)
-            if hist is None:
-                continue
-            closes=hist["Close"].dropna()
-            if len(closes)<100: continue
-            daily=closes.pct_change().dropna()
-            signal=(closes.pct_change(20)>0).shift(1).reindex(daily.index).fillna(False)
-            strat=daily[signal]
-            if len(strat): returns.extend(strat.tolist())
-        except Exception:
-            continue
-    if not returns:
-        raise HTTPException(502,"No historical data available for this universe.")
-    # Simple cross-sectional proxy statistics; not equivalent to portfolio-level execution simulation.
+    symbols=list(dict.fromkeys(tickers+([] if benchmark=="NONE" else [benchmark])))
+    histories,data_status=fetch_market_histories(symbols,period=period,min_observations=100)
+    warnings=list(data_status.get("warnings",[]))
+    import pandas as pd
     import numpy as np
-    arr=np.array(returns,dtype=float)
-    wins=float((arr>0).mean()*100)
-    avg=float(arr.mean()*100)
-    cumulative=np.cumprod(1+arr)
-    peak=np.maximum.accumulate(cumulative)
-    dd=(cumulative/peak-1)*100
-    return {"trades":int(len(arr)),"win_rate":round(wins,1),"average_return":round(avg,3),
-            "max_drawdown":round(float(dd.min()),2),
-            "note":"Preliminary signal-day diagnostic, not a complete portfolio backtest. It does not yet model portfolio rebalancing, stop/target intraday order, slippage, or overlapping positions. Do not use it as proof of an edge.",
-            "warnings": warnings, "data_status": "cached_or_fresh_daily"}
+    frames={}
+    for ticker in symbols:
+        h=histories.get(ticker)
+        if h is None or len(h)<100: continue
+        try:
+            f=h.copy()
+            f.columns=[str(c).title() for c in f.columns]
+            if "Close" not in f: continue
+            for col in ("Open","High","Low","Close","Volume"):
+                if col not in f: f[col]=f["Close"] if col!="Volume" else 0
+            f=f[["Open","High","Low","Close","Volume"]].apply(pd.to_numeric,errors="coerce").dropna(subset=["Close"])
+            frames[ticker]=f
+        except Exception: continue
+    bench=frames.get(benchmark) if benchmark!="NONE" else None
+    eligible=[t for t in tickers if t in frames]
+    if len(eligible)<2:
+        raise HTTPException(502,"Not enough cached historical price data to run a portfolio backtest. Let Atlas finish downloading its market history, then retry.")
+    # Align on common trading dates, preserving only data actually available at each date.
+    dates=sorted(set.intersection(*[set(frames[t].index) for t in eligible]))
+    if bench is not None: dates=sorted(set(dates).intersection(set(bench.index)))
+    if len(dates)<110:
+        raise HTTPException(502,"Historical data is incomplete for the selected universe. Refresh the price history and retry.")
+    close=pd.DataFrame({t:frames[t]["Close"].reindex(dates) for t in eligible},index=dates)
+    high=pd.DataFrame({t:frames[t]["High"].reindex(dates) for t in eligible},index=dates)
+    low=pd.DataFrame({t:frames[t]["Low"].reindex(dates) for t in eligible},index=dates)
+    volume=pd.DataFrame({t:frames[t]["Volume"].reindex(dates) for t in eligible},index=dates)
+    bclose=bench["Close"].reindex(dates) if bench is not None else None
+    weights=strategy["weights"]
+    scoring_model=str(payload.get("scoring_model","v2")).lower()
+    if scoring_model not in {"original","v2"}: raise HTTPException(422,"scoring_model must be original or v2.")
+    rets=close.pct_change()
+    mom20=close.pct_change(20)
+    mom60=close.pct_change(60)
+    rel20=mom20.sub(bclose.pct_change(20),axis=0) if bclose is not None else mom20
+    rel60=mom60.sub(bclose.pct_change(60),axis=0) if bclose is not None else mom60
+    vol=rets.rolling(20).std()*np.sqrt(252)
+    avgvol=volume.rolling(20).mean()
+    vol_ratio=volume/avgvol.replace(0,np.nan)
+    atr_pct=(high-low).rolling(14).mean()/close*100
+    score=pd.DataFrame(index=close.index,columns=close.columns,dtype=float)
+    if scoring_model=="original":
+        available_factors={"momentum":weights.get("momentum",0),"relative_strength":weights.get("relative_strength",0),
+                           "risk":weights.get("risk",0),"liquidity":weights.get("liquidity",0)}
+        weight_sum=sum(available_factors.values())
+        if weight_sum<=0: raise HTTPException(422,"Current strategy has no usable price-based factor weights.")
+        norm={k:v/weight_sum for k,v in available_factors.items()}
+        for i in range(60,len(dates)):
+            idx=dates[i]
+            raw={"momentum":mom20.loc[idx].rank(pct=True)*100,
+                 "relative_strength":rel20.loc[idx].rank(pct=True)*100,
+                 "risk":(-vol.loc[idx]).rank(pct=True)*100,
+                 "liquidity":np.log1p(avgvol.loc[idx].clip(lower=0)).rank(pct=True)*100}
+            score.loc[idx]=sum(raw[k]*norm[k] for k in norm)
+    else:
+        sma50=close.rolling(50).mean()
+        sma200=close.rolling(200).mean()
+        trend_quality=(close/sma50-1)*100+(sma50/sma200-1)*100
+        momentum_blend=0.40*mom20+0.60*mom60
+        relative_blend=0.40*rel20+0.60*rel60
+        for i in range(200,len(dates)):
+            idx=dates[i]
+            raw={"momentum":momentum_blend.loc[idx].rank(pct=True)*100,
+                 "relative_strength":relative_blend.loc[idx].rank(pct=True)*100,
+                 "trend_quality":trend_quality.loc[idx].rank(pct=True)*100,
+                 "risk":(-vol.loc[idx]).rank(pct=True)*100,
+                 "liquidity":np.log1p(avgvol.loc[idx].clip(lower=0)).rank(pct=True)*100,
+                 "volume_confirmation":vol_ratio.loc[idx].rank(pct=True)*100}
+            v2_weights=payload.get("v2_weights") or {"momentum":25,"relative_strength":25,"trend_quality":20,"risk":10,"liquidity":10,"volume_confirmation":10}
+            usable={k:max(0.0,float(v2_weights.get(k,0))) for k in raw}
+            total_weight=sum(usable.values())
+            if total_weight<=0: raise HTTPException(422,"V2 scoring weights must sum to a positive value.")
+            score.loc[idx]=sum(raw[k]*(usable[k]/total_weight) for k in raw)
+    # Benchmark regime uses only prior-day values at each rebalance.
+    regime_filter=bool(payload.get("regime_filter",False))
+    adaptive_sizing=bool(payload.get("adaptive_sizing",False))
+    regime_series={d:"NEUTRAL" for d in dates}
+    if bclose is not None:
+        b50=bclose.rolling(50).mean(); b200=bclose.rolling(200).mean()
+        for d in dates:
+            if pd.isna(b50.loc[d]) or pd.isna(b200.loc[d]): continue
+            if bclose.loc[d]>b50.loc[d] and b50.loc[d]>b200.loc[d]: regime_series[d]="BULL"
+            elif bclose.loc[d]<b50.loc[d] and b50.loc[d]<b200.loc[d]: regime_series[d]="BEAR"
+        # Daily close signal, next-close execution. Rebalance weekly to avoid churn.
+    cash=capital; positions={}; lots=[]; closed=[]; equity_rows=[]; trade_log=[]
+    max_positions=max(1,min(int(strategy["primary_count"]),10))
+    cap_per_name=capital*0.20
+    risk_budget=capital*float(strategy["max_loss_pct"])/100
+    per_position_risk=risk_budget/max_positions
+    horizon=max(5,int(strategy["horizon_days"]))
+    first_trade_index=201 if scoring_model=="v2" else 61
+    requested_start=payload.get("simulation_start")
+    requested_end=payload.get("simulation_end")
+    simulation_start_index=first_trade_index
+    simulation_end_index=len(dates)-1
+    if requested_start:
+        start_ts=pd.Timestamp(requested_start)
+        simulation_start_index=max(first_trade_index,next((j for j,d in enumerate(dates) if d>=start_ts),len(dates)))
+    if requested_end:
+        end_ts=pd.Timestamp(requested_end)
+        simulation_end_index=next((j for j in range(len(dates)-1,-1,-1) if dates[j]<=end_ts),-1)
+    if simulation_end_index-simulation_start_index<20:
+        raise HTTPException(422,"The selected simulation window has fewer than 21 usable trading sessions after indicator warmup.")
+    for i in range(simulation_start_index,simulation_end_index+1):
+        day=dates[i]; prev=dates[i-1]
+        # Exit evaluation uses today's OHLC for positions held before today's close.
+        for ticker,pos in list(positions.items()):
+            op=float(frames[ticker].loc[day,"Open"]); hi=float(high.loc[day,ticker]); lo=float(low.loc[day,ticker]); px=float(close.loc[day,ticker])
+            reason=None; exit_px=px
+            if op<=pos["stop"]: reason="STOP_GAP"; exit_px=op
+            elif op>=pos["target"]: reason="TARGET_GAP"; exit_px=op
+            elif lo<=pos["stop"] and hi>=pos["target"]: reason="STOP_AMBIGUOUS_BAR"; exit_px=pos["stop"]
+            elif lo<=pos["stop"]: reason="STOP"; exit_px=pos["stop"]
+            elif hi>=pos["target"]: reason="TARGET"; exit_px=pos["target"]
+            elif (i-pos["entry_i"])>=horizon: reason="TIME_EXIT"
+            if reason:
+                proceeds=pos["shares"]*exit_px; cost=pos["shares"]*pos["entry"]
+                cash+=proceeds; pnl=proceeds-cost
+                closed.append(pnl); trade_log.append({"date":str(day.date()),"ticker":ticker,"action":"SELL","shares":pos["shares"],"price":round(exit_px,4),"reason":reason,"realized_pnl":round(pnl,2),"entry_price":round(pos["entry"],4),"return_pct":round((exit_px/pos["entry"]-1)*100,2),"holding_days":i-pos["entry_i"]})
+                del positions[ticker]
+        # Rebalance each fifth trading session using yesterday's completed data.
+        if (i-(simulation_start_index if requested_start else 0))%rebalance_days==0:
+            signal_scores=score.loc[prev].dropna().sort_values(ascending=False)
+            candidates=[]
+            for ticker,val in signal_scores.items():
+                px=float(close.loc[prev,ticker])
+                av=float(avgvol.loc[prev,ticker]) if pd.notna(avgvol.loc[prev,ticker]) else 0
+                atr=float(atr_pct.loc[prev,ticker]) if pd.notna(atr_pct.loc[prev,ticker]) else 999
+                if px>=strategy["min_price"] and av>=strategy["min_avg_volume"] and atr<=strategy["max_atr_pct"] and val>=min_score_override:
+                    candidates.append((ticker,float(val)))
+            current_regime=regime_series.get(prev,"NEUTRAL")
+            if regime_filter and current_regime=="BEAR":
+                candidates=[]
+            chosen=[t for t,_ in candidates[:max_positions]]
+            # Exit names no longer selected only when horizon/stop/target has not already exited.
+            for ticker,pos in list(positions.items()):
+                if ticker not in chosen and (i-pos["entry_i"])>=min_hold_days:
+                    px=float(close.loc[day,ticker]); cash+=pos["shares"]*px
+                    pnl=pos["shares"]*(px-pos["entry"]); closed.append(pnl)
+                    trade_log.append({"date":str(day.date()),"ticker":ticker,"action":"SELL","shares":pos["shares"],"price":round(px,4),"reason":"REBALANCE","realized_pnl":round(pnl,2),"entry_price":round(pos["entry"],4),"return_pct":round((px/pos["entry"]-1)*100,2),"holding_days":i-pos["entry_i"]})
+                    del positions[ticker]
+            for ticker in chosen:
+                if ticker in positions or len(positions)>=max_positions: continue
+                px=float(close.loc[day,ticker])
+                atr=float((high[ticker]-low[ticker]).rolling(14).mean().iloc[i-1])
+                if not math.isfinite(atr) or atr<=0: continue
+                stop=max(0.01,px-stop_atr*atr); target=px+target_r*(px-stop)
+                risk_per_share=px-stop
+                regime_multiplier=(1.0 if current_regime=="BULL" else 0.65 if current_regime=="NEUTRAL" else 0.35)
+                if not adaptive_sizing: regime_multiplier=1.0
+                shares=min(int((per_position_risk*regime_multiplier)/risk_per_share),int((cap_per_name*regime_multiplier)/px),int(cash/px))
+                if shares<1: continue
+                cost=shares*px; cash-=cost
+                positions[ticker]={"shares":shares,"entry":px,"stop":stop,"target":target,"entry_i":i}
+                trade_log.append({"date":str(day.date()),"ticker":ticker,"action":"BUY","shares":shares,"price":round(px,4),"reason":"TOP_RANKED_SIGNAL","stop":round(stop,4),"target":round(target,4)})
+        holdings=sum(pos["shares"]*float(close.loc[day,t]) for t,pos in positions.items())
+        equity_rows.append({"date":str(day.date()),"equity":cash+holdings,"cash":cash,"holdings":holdings})
+    if not equity_rows: raise HTTPException(502,"No portfolio observations could be simulated.")
+    eq=pd.DataFrame(equity_rows).set_index("date")
+    vals=eq["equity"].astype(float).values
+    total_return=(vals[-1]/capital-1)*100
+    years=max((len(vals)-1)/252,1/252)
+    annualized=((vals[-1]/capital)**(1/years)-1)*100 if vals[-1]>0 else -100
+    peak=np.maximum.accumulate(vals); drawdown=(vals/peak-1)*100
+    daily_returns=pd.Series(vals).pct_change().dropna()
+    sharpe=float((daily_returns.mean()/daily_returns.std())*np.sqrt(252)) if len(daily_returns)>2 and daily_returns.std()>0 else None
+    wins=sum(1 for x in closed if x>0); losses=sum(1 for x in closed if x<0)
+    gross_win=sum(x for x in closed if x>0); gross_loss=abs(sum(x for x in closed if x<0))
+    benchmark_result=None
+    if bclose is not None:
+        b=bclose.reindex(pd.to_datetime(eq.index)).dropna()
+        if len(b)>1:
+            br=(float(b.iloc[-1]/b.iloc[0]-1)*100)
+            benchmark_result={"ticker":benchmark,"buy_hold_return_pct":round(br,2),"ending_value":round(capital*(1+br/100),2),"observations":len(b)}
+    # Close open positions at final close for completed-trade statistics, while
+    # keeping final equity marked-to-market and open positions visible.
+    open_positions=[]
+    last_day=dates[simulation_end_index]
+    for t,pos in positions.items():
+        px=float(close.loc[last_day,t]); open_positions.append({"ticker":t,"shares":pos["shares"],"entry":round(pos["entry"],4),"current_price":round(px,4),"stop":round(pos["stop"],4),"target":round(pos["target"],4),"unrealized_pnl":round(pos["shares"]*(px-pos["entry"]),2)})
+    curve=[{"date":str(d),"equity":round(float(r.equity),2),"cash":round(float(r.cash),2),"holdings":round(float(r.holdings),2)} for d,r in eq.iterrows()]
+    sell_trades=[x for x in trade_log if x.get("action")=="SELL"]
+    def summarize_trades(items):
+        pnls=[float(x.get("realized_pnl",0)) for x in items]
+        wins_n=sum(1 for v in pnls if v>0); gw=sum(v for v in pnls if v>0); gl=abs(sum(v for v in pnls if v<0))
+        return {"trades":len(items),"wins":wins_n,"losses":sum(1 for v in pnls if v<0),"win_rate_pct":round(wins_n/len(items)*100,1) if items else None,"realized_pnl":round(sum(pnls),2),"average_pnl":round(sum(pnls)/len(items),2) if items else 0,"profit_factor":round(gw/gl,2) if gl else (None if not gw else "Infinity"),"average_return_pct":round(sum(float(x.get("return_pct",0)) for x in items)/len(items),2) if items else 0}
+    by_ticker=[]
+    for ticker in sorted(set(x["ticker"] for x in sell_trades)):
+        by_ticker.append({"ticker":ticker,**summarize_trades([x for x in sell_trades if x["ticker"]==ticker])})
+    by_ticker.sort(key=lambda x:x["realized_pnl"])
+    by_exit_reason=[]
+    for reason in sorted(set(x.get("reason","UNKNOWN") for x in sell_trades)):
+        by_exit_reason.append({"reason":reason,**summarize_trades([x for x in sell_trades if x.get("reason","UNKNOWN")==reason])})
+    stop_review=[]
+    for trade in sell_trades:
+        if not str(trade.get("reason","")).startswith("STOP"): continue
+        try: idx=dates.index(pd.Timestamp(trade["date"]))
+        except ValueError: continue
+        future=close[trade["ticker"]].iloc[idx+1:idx+21].dropna()
+        if len(future)<5: continue
+        ep=float(trade["price"]); up=(float(future.max())/ep-1)*100; down=(float(future.min())/ep-1)*100
+        stop_review.append({"ticker":trade["ticker"],"date":trade["date"],"exit_price":round(ep,4),"max_upside_next_20d_pct":round(up,2),"max_downside_next_20d_pct":round(down,2),"recovered_3pct":bool(up>=3),"observations":len(future)})
+    stop_diagnostics={"stopped_trades_reviewed":len(stop_review),"recovered_3pct_count":sum(1 for x in stop_review if x["recovered_3pct"]),"recovered_3pct_pct":round(sum(1 for x in stop_review if x["recovered_3pct"])/len(stop_review)*100,1) if stop_review else None,"examples":stop_review[:100],"method":"Post-exit 20-session price path; diagnostic only, not proof a stop was wrong."}
+    rebalance_count=sum(1 for x in sell_trades if x.get("reason")=="REBALANCE")
+    split=max(1,min(len(vals)-1,int(len(vals)*0.70)))
+    def segment_stats(segment):
+        if len(segment)<2: return {"return_pct":None,"max_drawdown_pct":None,"observations":len(segment)}
+        sd=segment/np.maximum.accumulate(segment)-1
+        return {"return_pct":round((segment[-1]/segment[0]-1)*100,2),"max_drawdown_pct":round(float(sd.min()*100),2),"observations":len(segment)}
+    out_of_sample={"method":"Chronological 70% development / 30% holdout split; fixed settings throughout; no optimization performed.","development":segment_stats(vals[:split]),"holdout":segment_stats(vals[split:])}
+    return {"simulation_type":"portfolio_level_daily_ohlc","period":period,"simulation_start":str(dates[simulation_start_index].date()),"simulation_end":str(last_day.date()),"starting_capital":capital,"ending_value":round(float(vals[-1]),2),
+        "total_return_pct":round(total_return,2),"annualized_return_pct":round(annualized,2),"max_drawdown_pct":round(float(drawdown.min()),2),
+        "sharpe":round(sharpe,2) if sharpe is not None else None,"closed_trades":len(closed),"win_rate_pct":round(wins/len(closed)*100,1) if closed else None,
+        "profit_factor":round(gross_win/gross_loss,2) if gross_loss>0 else (None if gross_win==0 else "Infinity"),
+        "realized_pnl":round(float(sum(closed)),2),"unrealized_pnl":round(float(sum(x["unrealized_pnl"] for x in open_positions)),2),
+        "cash":round(float(cash),2),"holdings_value":round(float(sum(x["shares"]*float(close.loc[last_day,t]) for t,x in positions.items())),2),
+        "benchmark_result":benchmark_result,"equity_curve":curve,"trade_log":trade_log[-500:],"open_positions":open_positions,
+        "diagnostics":{"by_ticker":by_ticker,"by_exit_reason":by_exit_reason,"stop_review":stop_diagnostics,"rebalance":{"rebalance_exits":rebalance_count,"all_closed_trades":len(sell_trades),"rebalance_share_pct":round(rebalance_count/len(sell_trades)*100,1) if sell_trades else None},"out_of_sample":out_of_sample},
+        "regime_summary":{"bull_days":sum(1 for d in dates if regime_series.get(d)=="BULL"),"neutral_days":sum(1 for d in dates if regime_series.get(d)=="NEUTRAL"),"bear_days":sum(1 for d in dates if regime_series.get(d)=="BEAR"),"regime_filter_enabled":regime_filter,"adaptive_sizing_enabled":adaptive_sizing},
+        "settings_used":{"scoring_model":scoring_model,"primary_count":max_positions,"max_loss_pct":strategy["max_loss_pct"],"single_stock_cap_pct":20,"horizon_days":horizon,"stop_atr":stop_atr,"target_r":target_r,"rebalance_days":rebalance_days,"min_score":min_score_override,"min_hold_days":min_hold_days,"weights":weights,"regime_filter":regime_filter,"adaptive_sizing":adaptive_sizing,"universe_size":len(tickers)},
+        "warnings":warnings+["Historical signals use price-only factor proxies. Quality and valuation cannot be reconstructed point-in-time from the available feed.","Daily OHLC simulation uses conservative stop-first handling when stop and target are both touched in one session.","No commissions, slippage, taxes, or dividend cash flows are included. Historical price adjustment behavior depends on the cached Yahoo Finance series."],
+        "data_status":"cached_daily_history","as_of":datetime.now(timezone.utc).isoformat()}
+
+
+@app.post("/api/backtest/rolling-study")
+def backtest_rolling_study(payload:dict[str,Any]):
+    """Evaluate the four Atlas model variants across 12 non-overlapping and 23 rolling two-month windows."""
+    import pandas as pd
+    base=dict(payload)
+    try:
+        strategy=StrategyPayload(**base.get("strategy",{})).model_dump()
+    except Exception as e:
+        raise HTTPException(422,str(e))
+    capital=float(base.get("starting_capital",5000))
+    benchmark=str(base.get("benchmark","SPY")).upper()
+    variants=[("original","original",False,False),("v2","v2",False,False),
+              ("v2_regime","v2",True,False),("v2_regime_adaptive","v2",True,True)]
+    # Fetch once to establish the actual common market-data calendar; each simulation
+    # then reuses the application's history cache and includes indicator warm-up data.
+    syms=list(dict.fromkeys(strategy["universe"][:100]+[benchmark]))
+    histories,status=fetch_market_histories(syms,period="3y",min_observations=100)
+    valid=[t for t in strategy["universe"][:100] if t in histories and histories[t] is not None and len(histories[t])>=100]
+    if len(valid)<2 or benchmark not in histories:
+        raise HTTPException(502,"Insufficient cached three-year price history for the rolling study. Refresh market history and retry.")
+    common=sorted(set.intersection(*[set(histories[t].index) for t in valid]+[set(histories[benchmark].index)]))
+    if len(common)<500:
+        raise HTTPException(502,"The available history does not cover two years plus indicator warm-up.")
+    last=pd.Timestamp(common[-1]).normalize()
+    # Use 12 consecutive, adjacent two-calendar-month windows ending at the latest
+    # available session, plus 23 monthly-start rolling windows.
+    def session_on_or_after(day):
+        return next((d for d in common if pd.Timestamp(d).normalize()>=pd.Timestamp(day).normalize()),None)
+    def session_on_or_before(day):
+        return next((d for d in reversed(common) if pd.Timestamp(d).normalize()<=pd.Timestamp(day).normalize()),None)
+    rolling=[]
+    for offset in range(23,0,-1):
+        st=last-pd.DateOffset(months=offset+1)
+        en=st+pd.DateOffset(months=2)-pd.Timedelta(days=1)
+        a=session_on_or_after(st); b=session_on_or_before(min(en,last))
+        if a is not None and b is not None and a<b:
+            rolling.append({"window_id":f"rolling_{len(rolling)+1:02d}","start":str(pd.Timestamp(a).date()),"end":str(pd.Timestamp(b).date()),"type":"rolling_monthly"})
+    consecutive=[]
+    for k in range(12):
+        st=last-pd.DateOffset(months=(12-k)*2)
+        en=st+pd.DateOffset(months=2)-pd.Timedelta(days=1)
+        a=session_on_or_after(st); b=session_on_or_before(min(en,last))
+        if a is not None and b is not None and a<b:
+            consecutive.append({"window_id":f"consecutive_{k+1:02d}","start":str(pd.Timestamp(a).date()),"end":str(pd.Timestamp(b).date()),"type":"consecutive"})
+    windows=consecutive+rolling
+    if not windows:
+        raise HTTPException(502,"Could not construct usable two-month windows from the available price history.")
+    all_results=[]
+    for window in windows:
+        for name,scoring,regime,adaptive in variants:
+            run={**base,"strategy":strategy,"period":"3y","benchmark":benchmark,
+                 "starting_capital":capital,"simulation_start":window["start"],"simulation_end":window["end"],
+                 "scoring_model":scoring,"regime_filter":regime,"adaptive_sizing":adaptive,
+                 "stop_atr":float(base.get("stop_atr",2.0)),"target_r":float(base.get("target_r",1.5)),
+                 "rebalance_days":int(base.get("rebalance_days",5)),"min_hold_days":int(base.get("min_hold_days",0))}
+            try:
+                result=backtest(run)
+                spy=(result.get("benchmark_result") or {}).get("buy_hold_return_pct")
+                all_results.append({**window,"model_variant":name,"return_pct":result["total_return_pct"],
+                    "spy_return_pct":spy,"excess_vs_spy_pp":round(result["total_return_pct"]-(spy or 0),2),
+                    "max_drawdown_pct":result["max_drawdown_pct"],"sharpe":result["sharpe"],
+                    "profit_factor":result["profit_factor"],"closed_trades":result["closed_trades"],
+                    "ending_value":result["ending_value"]})
+            except HTTPException as e:
+                all_results.append({**window,"model_variant":name,"error":str(e.detail)})
+    summaries={}
+    for name,_,_,_ in variants:
+        rows=[x for x in all_results if x["model_variant"]==name and "error" not in x]
+        def avg(key):
+            vals=[float(x[key]) for x in rows if x.get(key) is not None and isinstance(x.get(key),(int,float))]
+            return round(sum(vals)/len(vals),2) if vals else None
+        summaries[name]={"valid_windows":len(rows),"avg_return_pct":avg("return_pct"),
+            "median_return_pct":round(float(pd.Series([x["return_pct"] for x in rows]).median()),2) if rows else None,
+            "avg_spy_return_pct":avg("spy_return_pct"),"avg_excess_vs_spy_pp":avg("excess_vs_spy_pp"),
+            "periods_beating_spy":sum(1 for x in rows if x.get("excess_vs_spy_pp",-999)>0),
+            "win_rate_vs_spy_pct":round(sum(1 for x in rows if x.get("excess_vs_spy_pp",-999)>0)/len(rows)*100,1) if rows else None,
+            "worst_period_pct":min([x["return_pct"] for x in rows],default=None),
+            "avg_max_drawdown_pct":avg("max_drawdown_pct"),"avg_sharpe":avg("sharpe"),"total_trades":sum(x["closed_trades"] for x in rows)}
+    def summarize_group(group_type):
+        out={}
+        for name,_,_,_ in variants:
+            rows=[x for x in all_results if x["model_variant"]==name and x.get("type")==group_type and "error" not in x]
+            out[name]={"valid_windows":len(rows),"avg_return_pct":round(sum(x["return_pct"] for x in rows)/len(rows),2) if rows else None,
+                "avg_spy_return_pct":round(sum(x["spy_return_pct"] for x in rows if x.get("spy_return_pct") is not None)/max(1,sum(1 for x in rows if x.get("spy_return_pct") is not None)),2) if rows else None,
+                "avg_excess_vs_spy_pp":round(sum(x["excess_vs_spy_pp"] for x in rows)/len(rows),2) if rows else None,
+                "periods_beating_spy":sum(1 for x in rows if x.get("excess_vs_spy_pp",-999)>0),
+                "win_rate_vs_spy_pct":round(sum(1 for x in rows if x.get("excess_vs_spy_pp",-999)>0)/len(rows)*100,1) if rows else None,
+                "worst_period_pct":min([x["return_pct"] for x in rows],default=None),
+                "avg_max_drawdown_pct":round(sum(x["max_drawdown_pct"] for x in rows)/len(rows),2) if rows else None}
+        return out
+    rankings=sorted(summaries,key=lambda n:(summaries[n]["avg_excess_vs_spy_pp"] if summaries[n]["avg_excess_vs_spy_pp"] is not None else -999,
+        summaries[n]["win_rate_vs_spy_pct"] if summaries[n]["win_rate_vs_spy_pct"] is not None else -1),reverse=True)
+    return {"study":"two_month_rolling","data_start":str(pd.Timestamp(common[0]).date()),"data_end":str(last.date()),
+        "starting_capital":capital,"benchmark":benchmark,"window_counts":{"consecutive":len(consecutive),"rolling_monthly":len(rolling)},
+        "model_count":len(variants),"run_count":len(all_results),"summaries":summaries,"summary_by_window_type":{"consecutive":summarize_group("consecutive"),"rolling_monthly":summarize_group("rolling_monthly")},"consistency_ranking":rankings,
+        "results":all_results,"warnings":list(status.get("warnings",[]))+[
+            "Rolling monthly windows overlap and are not statistically independent.",
+            "Each window is independently initialized with the same starting capital; positions are not carried between windows.",
+            "Signals use price-only factors and cached Yahoo Finance history; no commissions, slippage, taxes, or dividend cash flows are included.",
+            "This is a retrospective comparison, not a live forecast or guarantee of future outperformance."]}
+
+
+# Background weight-sweep jobs are held in process memory. This avoids tying up the
+# browser request; the UI polls progress and receives the final result when ready.
+_WEIGHT_SWEEP_JOBS = {}
+_WEIGHT_SWEEP_LOCK = threading.Lock()
+
+def _weight_sweep_worker(job_id: str, payload: dict):
+    with _WEIGHT_SWEEP_LOCK:
+        _WEIGHT_SWEEP_JOBS[job_id]["status"] = "running"
+    try:
+        result = _compute_weight_sweep(payload, job_id)
+        with _WEIGHT_SWEEP_LOCK:
+            job = _WEIGHT_SWEEP_JOBS.get(job_id)
+            if job is not None:
+                job.update({"status":"completed","progress":job["total"],"result":result,"completed_at":datetime.now(timezone.utc).isoformat()})
+    except Exception as exc:
+        logging.exception("Weight sweep job %s failed", job_id)
+        with _WEIGHT_SWEEP_LOCK:
+            job = _WEIGHT_SWEEP_JOBS.get(job_id)
+            if job is not None:
+                job.update({"status":"failed","error":str(exc)[:1000],"completed_at":datetime.now(timezone.utc).isoformat()})
+
+@app.post("/api/backtest/weight-sweep")
+def start_backtest_weight_sweep(payload:dict[str,Any], background_tasks: BackgroundTasks):
+    job_id = str(uuid.uuid4())
+    # 60 profiles × up to 23 monthly windows; progress total is refined by worker.
+    with _WEIGHT_SWEEP_LOCK:
+        _WEIGHT_SWEEP_JOBS[job_id] = {"job_id":job_id,"status":"queued","progress":0,"total":1380,"message":"Queued 60-profile weight sweep"}
+    background_tasks.add_task(_weight_sweep_worker, job_id, dict(payload))
+    return {"job_id":job_id,"status":"queued","progress":0,"total":1380,"message":"60-profile weight sweep queued"}
+
+@app.get("/api/backtest/weight-sweep/{job_id}")
+def get_backtest_weight_sweep(job_id:str):
+    with _WEIGHT_SWEEP_LOCK:
+        job = _WEIGHT_SWEEP_JOBS.get(job_id)
+        if job is None:
+            raise HTTPException(404,"Weight sweep job not found. It may have expired after a server restart.")
+        # Avoid returning bulky result while queued/running.
+        return dict(job)
+
+def _compute_weight_sweep(payload:dict[str,Any], job_id:str|None=None):
+    """Compare a predeclared set of V2 price-factor weights on identical 60-calendar-day windows.
+    The first 70% of chronological windows selects weights; the final 30% is untouched holdout.
+    """
+    import pandas as pd
+    base=dict(payload)
+    try: strategy=StrategyPayload(**base.get("strategy",{})).model_dump()
+    except Exception as e: raise HTTPException(422,str(e))
+    capital=float(base.get("starting_capital",5000)); benchmark=str(base.get("benchmark","SPY")).upper()
+    syms=list(dict.fromkeys(strategy["universe"][:100]+[benchmark]))
+    histories,status=fetch_market_histories(syms,period="3y",min_observations=220)
+    valid=[t for t in strategy["universe"][:100] if t in histories and histories[t] is not None and len(histories[t])>=220]
+    if len(valid)<2 or benchmark not in histories: raise HTTPException(502,"Insufficient common historical price data. Refresh market history and retry.")
+    common=sorted(set.intersection(*[set(histories[t].index) for t in valid]+[set(histories[benchmark].index)]))
+    if len(common)<500: raise HTTPException(502,"At least two years plus indicator warm-up are required for weight testing.")
+    last=pd.Timestamp(common[-1]).normalize()
+    def on_or_after(day): return next((d for d in common if pd.Timestamp(d).normalize()>=pd.Timestamp(day).normalize()),None)
+    def on_or_before(day): return next((d for d in reversed(common) if pd.Timestamp(d).normalize()<=pd.Timestamp(day).normalize()),None)
+    windows=[]
+    # 23 monthly-start windows, all exactly two calendar months by construction.
+    for offset in range(23,0,-1):
+        st=last-pd.DateOffset(months=offset+1); en=st+pd.DateOffset(months=2)-pd.Timedelta(days=1)
+        a=on_or_after(st); b=on_or_before(min(en,last))
+        if a is not None and b is not None and a<b and (pd.Timestamp(b).normalize()-pd.Timestamp(a).normalize()).days>=50:
+            windows.append({"window_id":f"W{len(windows)+1:02d}","start":str(pd.Timestamp(a).date()),"end":str(pd.Timestamp(b).date())})
+    if len(windows)<12: raise HTTPException(502,"Not enough complete two-month windows to run a reliable weight sweep.")
+    # Deliberately small, predeclared, interpretable search grid; avoid an enormous in-sample fishing expedition.
+    profiles=[
+      {"momentum":35,"relative_strength":25,"trend_quality":15,"risk":10,"liquidity":10,"volume_confirmation":5},
+      {"momentum":25,"relative_strength":35,"trend_quality":15,"risk":10,"liquidity":10,"volume_confirmation":5},
+      {"momentum":20,"relative_strength":20,"trend_quality":30,"risk":10,"liquidity":10,"volume_confirmation":10},
+      {"momentum":30,"relative_strength":25,"trend_quality":20,"risk":15,"liquidity":5,"volume_confirmation":5},
+      {"momentum":25,"relative_strength":25,"trend_quality":20,"risk":20,"liquidity":5,"volume_confirmation":5},
+      {"momentum":25,"relative_strength":25,"trend_quality":15,"risk":10,"liquidity":15,"volume_confirmation":10},
+      {"momentum":20,"relative_strength":25,"trend_quality":20,"risk":15,"liquidity":10,"volume_confirmation":10},
+      {"momentum":40,"relative_strength":20,"trend_quality":15,"risk":10,"liquidity":10,"volume_confirmation":5},
+      {"momentum":20,"relative_strength":40,"trend_quality":15,"risk":10,"liquidity":10,"volume_confirmation":5},
+      {"momentum":20,"relative_strength":20,"trend_quality":20,"risk":20,"liquidity":10,"volume_confirmation":10},
+      {"momentum":30,"relative_strength":20,"trend_quality":20,"risk":10,"liquidity":10,"volume_confirmation":10},
+      {"momentum":25,"relative_strength":25,"trend_quality":25,"risk":10,"liquidity":5,"volume_confirmation":10},
+      {"momentum":25,"relative_strength":25,"trend_quality":20,"risk":10,"liquidity":10,"volume_confirmation":10}
+    ]
+    # Expand the hand-picked seed set into a reproducible, broad search of 60
+    # distinct profiles. Every factor stays between 5% and 40%, in 5-point
+    # increments, and every profile sums to 100%. The seed makes runs comparable.
+    rng = random.Random(20261227)
+    seen = {tuple(p[k] for k in ("momentum","relative_strength","trend_quality","risk","liquidity","volume_confirmation")) for p in profiles}
+    factor_keys = ("momentum","relative_strength","trend_quality","risk","liquidity","volume_confirmation")
+    while len(profiles) < 60:
+        units = [1] * 6
+        remaining = 20 - 6
+        for _ in range(remaining):
+            units[rng.randrange(6)] += 1
+        rng.shuffle(units)
+        candidate = {k: int(v * 5) for k, v in zip(factor_keys, units)}
+        signature = tuple(candidate[k] for k in factor_keys)
+        if max(candidate.values()) > 40 or signature in seen:
+            continue
+        seen.add(signature)
+        profiles.append(candidate)
+    split=max(1,min(len(windows)-1,int(len(windows)*0.70)))
+    rows=[]
+    total_runs=len(profiles)*len(windows)
+    if job_id:
+        with _WEIGHT_SWEEP_LOCK:
+            if job_id in _WEIGHT_SWEEP_JOBS:
+                _WEIGHT_SWEEP_JOBS[job_id].update({"total":total_runs,"message":"Running historical simulations"})
+    for pi,weights in enumerate(profiles,1):
+        for wi,w in enumerate(windows):
+            run={**base,"strategy":strategy,"period":"3y","benchmark":benchmark,"starting_capital":capital,
+                 "simulation_start":w["start"],"simulation_end":w["end"],"scoring_model":"v2","v2_weights":weights,
+                 "regime_filter":False,"adaptive_sizing":False,"stop_atr":float(base.get("stop_atr",2.0)),
+                 "target_r":float(base.get("target_r",1.5)),"rebalance_days":int(base.get("rebalance_days",5)),
+                 "min_hold_days":int(base.get("min_hold_days",0))}
+            try:
+                r=backtest(run); spy=(r.get("benchmark_result") or {}).get("buy_hold_return_pct")
+                rows.append({**w,"profile_id":pi,"weights":weights,"split":"train" if wi<split else "holdout",
+                  "return_pct":r["total_return_pct"],"spy_return_pct":spy,
+                  "excess_pp":round(r["total_return_pct"]-(spy or 0),2),"max_drawdown_pct":r["max_drawdown_pct"],
+                  "sharpe":r.get("sharpe"),"trades":r.get("closed_trades",0)})
+            except HTTPException as e:
+                rows.append({**w,"profile_id":pi,"weights":weights,"split":"train" if wi<split else "holdout","error":str(e.detail)})
+            finally:
+                if job_id:
+                    with _WEIGHT_SWEEP_LOCK:
+                        job = _WEIGHT_SWEEP_JOBS.get(job_id)
+                        if job is not None:
+                            job["progress"] = len(rows)
+                            job["message"] = f"Completed {len(rows)} of {total_runs} simulations"
+    summaries=[]
+    for pi,weights in enumerate(profiles,1):
+        def stats(split_name):
+            rr=[x for x in rows if x["profile_id"]==pi and x["split"]==split_name and "error" not in x]
+            if not rr:return {"valid":0,"avg_excess_pp":None,"median_excess_pp":None,"beat_spy":0,"win_rate_pct":None,"worst_excess_pp":None,"avg_drawdown_pct":None,"avg_sharpe":None}
+            ex=[x["excess_pp"] for x in rr]
+            sharpes=[float(x["sharpe"]) for x in rr if x.get("sharpe") is not None]
+            return {"valid":len(rr),"avg_excess_pp":round(sum(ex)/len(ex),2),"median_excess_pp":round(float(pd.Series(ex).median()),2),
+              "beat_spy":sum(v>0 for v in ex),"win_rate_pct":round(sum(v>0 for v in ex)/len(ex)*100,1),
+              "worst_excess_pp":round(min(ex),2),"avg_drawdown_pct":round(sum(x["max_drawdown_pct"] for x in rr)/len(rr),2),
+              "avg_sharpe":round(sum(sharpes)/len(sharpes),2) if sharpes else None}
+        tr=stats("train"); ho=stats("holdout")
+        # Selection objective rewards average excess and consistency, penalizes severe negative windows and drawdown.
+        objective=(-999 if tr["valid"]<max(4,split-2) else (tr["avg_excess_pp"] or -999)+0.035*((tr["win_rate_pct"] or 0)-50)+0.10*(tr["worst_excess_pp"] or 0)-0.08*abs(tr["avg_drawdown_pct"] or 0))
+        holdout_pass = bool(ho["valid"] >= max(2, len(windows)-split-1) and (ho["avg_excess_pp"] or -999) > 0 and (ho["win_rate_pct"] or 0) >= 60)
+        summaries.append({"profile_id":pi,"weights":weights,"train":tr,"holdout":ho,"selection_score":round(objective,3),"holdout_validation":"PASS" if holdout_pass else "NOT PASSED"})
+    ranked=sorted(summaries,key=lambda x:x["selection_score"],reverse=True)
+    best=ranked[0] if ranked else None
+    # Expanding-window walk-forward: for each later window, select a profile
+    # using only earlier windows, then score that chosen profile on the next
+    # unseen window. No future/holdout observations enter the selection step.
+    walk_forward=[]
+    warmup=max(5, min(8, split-1))
+    for wi in range(warmup, len(windows)):
+        prior=[]
+        for pi, weights in enumerate(profiles,1):
+            hist=[x for x in rows if x["profile_id"]==pi and "error" not in x and windows.index(next(w for w in windows if w["window_id"]==x["window_id"])) < wi]
+            if len(hist)<warmup: continue
+            ex=[x["excess_pp"] for x in hist]
+            score=sum(ex)/len(ex)+0.035*((sum(v>0 for v in ex)/len(ex)*100)-50)+0.10*min(ex)-0.08*abs(sum(x["max_drawdown_pct"] for x in hist)/len(hist))
+            prior.append((score,pi,weights))
+        if not prior: continue
+        _,chosen_id,chosen_weights=max(prior,key=lambda z:z[0])
+        test=next((x for x in rows if x["profile_id"]==chosen_id and x["window_id"]==windows[wi]["window_id"] and "error" not in x),None)
+        if test:
+            walk_forward.append({"window_id":test["window_id"],"start":test["start"],"end":test["end"],"profile_id":chosen_id,"weights":chosen_weights,"return_pct":test["return_pct"],"spy_return_pct":test["spy_return_pct"],"excess_pp":test["excess_pp"],"max_drawdown_pct":test["max_drawdown_pct"]})
+    wf_excess=[x["excess_pp"] for x in walk_forward]
+    walk_forward_summary={"windows":len(walk_forward),"avg_excess_pp":round(sum(wf_excess)/len(wf_excess),2) if wf_excess else None,"beat_spy":sum(v>0 for v in wf_excess),"win_rate_pct":round(sum(v>0 for v in wf_excess)/len(wf_excess)*100,1) if wf_excess else None,"worst_excess_pp":round(min(wf_excess),2) if wf_excess else None,"method":"Expanding-window selection: each test window uses only earlier windows to select its factor profile."}
+    response = {"study":"two_month_weight_sweep","data_start":str(pd.Timestamp(common[0]).date()),"data_end":str(last.date()),
+      "window_count":len(windows),"train_windows":split,"holdout_windows":len(windows)-split,"profiles_tested":len(profiles),
+      "simulation_count":len(rows),"best_training_profile":best,"rankings":ranked,"results":rows,
+      "validation_summary":{"profiles_passing_holdout":sum(1 for x in ranked if x["holdout_validation"]=="PASS"),"holdout_rule":"Positive average excess versus SPY and at least 60% of valid holdout windows beating SPY. This is a diagnostic threshold, not a guarantee."},
+      "walk_forward_summary":walk_forward_summary,"walk_forward_results":walk_forward,
+      "warnings":list(status.get("warnings",[]))+["60 reproducible profiles were tested. Profiles are ranked only on the earlier 70% of chronological two-month windows; the later 30% is held out and never used to rank or tune them.",
+      "Windows overlap by design; win rates are descriptive and not independent observations.",
+      "V2 factors are price-derived proxies: trend quality, relative strength, momentum, volatility risk, liquidity and volume confirmation. No point-in-time fundamentals, commissions, slippage or taxes are modeled.",
+      "No weighting can be guaranteed to beat SPY consistently; a strong holdout result is evidence to investigate, not a forecast."]}
+    # Pandas/NumPy scalars (especially numpy.int64 counts) are not JSON serializable by FastAPI.
+    # Normalize the complete nested response before it reaches FastAPI's response encoder.
+    def _json_safe(value):
+        if isinstance(value, dict):
+            return {str(k): _json_safe(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple, set)):
+            return [_json_safe(v) for v in value]
+        if value is None or isinstance(value, (str, int, bool)):
+            return value
+        if isinstance(value, float):
+            import math
+            return value if math.isfinite(value) else None
+        # NumPy scalar types expose item(); convert them to native Python values.
+        item = getattr(value, "item", None)
+        if callable(item):
+            try:
+                return _json_safe(item())
+            except (TypeError, ValueError):
+                pass
+        # Convert pandas timestamps and other date-like scalar objects to ISO text.
+        if type(value).__module__.startswith("pandas") and callable(getattr(value, "isoformat", None)):
+            return value.isoformat()
+        return str(value)
+    return _json_safe(response)
+
+
+@app.post("/api/backtest/experiment")
+def backtest_experiment(payload:dict[str,Any]):
+    """Compare model architecture and risk settings over identical dates and universe."""
+    base=dict(payload)
+    try: strategy=StrategyPayload(**base.get("strategy",{})).model_dump()
+    except Exception as e: raise HTTPException(422,str(e))
+    period=str(base.get("period","2y")).lower()
+    if period not in {"1y","2y","3y","5y"}: raise HTTPException(422,"Period must be 1y, 2y, 3y, or 5y.")
+    model_variants=base.get("model_variants",["original","v2","v2_regime","v2_regime_adaptive"])
+    valid_variants={"original","v2","v2_regime","v2_regime_adaptive"}
+    if not model_variants or any(v not in valid_variants for v in model_variants):
+        raise HTTPException(422,"Unknown model variant.")
+    stops=base.get("stop_atr_values",[1.5,2.0,2.5])
+    targets=base.get("target_r_values",[1.5,2.0])
+    rebalances=base.get("rebalance_days_values",[5,10])
+    scores=base.get("min_score_values",[strategy["min_score"]])
+    holds=base.get("min_hold_days_values",[0])
+    combos=[(variant,float(st),float(tg),int(rb),float(sc),int(mh)) for variant in model_variants
+            for st in stops for tg in targets for rb in rebalances for sc in scores for mh in holds]
+    if not combos or len(combos)>72: raise HTTPException(422,"Choose no more than 72 experiment combinations.")
+    results=[]
+    for n,(variant,st,tg,rb,sc,mh) in enumerate(combos,1):
+        regime=variant in {"v2_regime","v2_regime_adaptive"}
+        adaptive=variant=="v2_regime_adaptive"
+        run_payload={**base,"strategy":strategy,"scoring_model":"original" if variant=="original" else "v2",
+            "regime_filter":regime,"adaptive_sizing":adaptive,"stop_atr":st,"target_r":tg,
+            "rebalance_days":rb,"min_score":sc,"min_hold_days":mh}
+        try:
+            r=backtest(run_payload)
+            results.append({"experiment":n,"model_variant":variant,
+                "settings":{"model_variant":variant,"stop_atr":st,"target_r":tg,"rebalance_days":rb,
+                            "min_score":sc,"min_hold_days":mh,"regime_filter":regime,"adaptive_sizing":adaptive},
+                "total_return_pct":r["total_return_pct"],"annualized_return_pct":r["annualized_return_pct"],
+                "max_drawdown_pct":r["max_drawdown_pct"],"profit_factor":r["profit_factor"],
+                "win_rate_pct":r["win_rate_pct"],"closed_trades":r["closed_trades"],
+                "ending_value":r["ending_value"],"sharpe":r["sharpe"],
+                "benchmark_return_pct":(r.get("benchmark_result") or {}).get("buy_hold_return_pct"),
+                "excess_return_pct":round(r["total_return_pct"]-(r.get("benchmark_result") or {}).get("buy_hold_return_pct",0),2),
+                "realized_pnl":r["realized_pnl"],"unrealized_pnl":r["unrealized_pnl"]})
+        except HTTPException as e:
+            results.append({"experiment":n,"model_variant":variant,
+                "settings":{"model_variant":variant,"stop_atr":st,"target_r":tg,"rebalance_days":rb,
+                            "min_score":sc,"min_hold_days":mh,"regime_filter":regime,"adaptive_sizing":adaptive},
+                "error":str(e.detail)})
+    valid=[x for x in results if "error" not in x]
+    by_return=sorted(valid,key=lambda x:x["total_return_pct"],reverse=True)
+    by_drawdown=sorted(valid,key=lambda x:x["max_drawdown_pct"],reverse=True)
+    by_sharpe=sorted(valid,key=lambda x:(x["sharpe"] if x["sharpe"] is not None else -999),reverse=True)
+    return {"period":period,"starting_capital":float(base.get("starting_capital",5000)),
+        "benchmark":str(base.get("benchmark","SPY")).upper(),"experiment_count":len(results),
+        "valid_count":len(valid),"results":results,
+        "rankings":{"highest_return":[x["experiment"] for x in by_return],
+                    "lowest_drawdown":[x["experiment"] for x in by_drawdown],
+                    "best_sharpe":[x["experiment"] for x in by_sharpe]},
+        "best_return":by_return[0] if by_return else None,
+        "best_drawdown":by_drawdown[0] if by_drawdown else None,
+        "best_sharpe":by_sharpe[0] if by_sharpe else None,
+        "model_comparison":{variant:{"count":sum(1 for x in valid if x["model_variant"]==variant),
+            "average_return_pct":round(sum(x["total_return_pct"] for x in valid if x["model_variant"]==variant)/
+                max(1,sum(1 for x in valid if x["model_variant"]==variant)),2),
+            "best_return_pct":max([x["total_return_pct"] for x in valid if x["model_variant"]==variant],default=None),
+            "average_excess_return_pct":round(sum(x["excess_return_pct"] for x in valid if x["model_variant"]==variant)/
+                max(1,sum(1 for x in valid if x["model_variant"]==variant)),2)}
+            for variant in model_variants},
+        "methodology":"All variants use identical dates, capital, benchmark, universe and parameter grid. Original scoring is compared with V2 price-only scoring, V2 plus bearish-regime entry filter, and V2 plus regime filter and adaptive sizing. Rankings are in-sample diagnostics, not proof of future outperformance. Use a separate untouched holdout period before selecting a model."}
 
 if os.path.isdir("dist"):
     from fastapi.staticfiles import StaticFiles
