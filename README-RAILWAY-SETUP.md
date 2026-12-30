@@ -1,3 +1,20 @@
+# Atlas unified two-month optimizer release
+
+This package keeps the optimizer as the single backtesting workflow in the Strategy Settings area.
+It evaluates twelve consecutive two-calendar-month windows over the latest available two years,
+uses a fixed minimum entry score of 60, and tests six factor-weight profiles, three ATR stop
+multipliers, and four R-multiple profit targets. That is 864 parameter/window simulations before
+unavailable-data cases are excluded.
+
+The first 67% of chronological windows are used to rank configurations. The final 33% are
+held out for validation. Training rank is displayed separately from the holdout-only reliability
+diagnostic; no optimizer result is automatically applied to the live strategy. Positions remain
+open until a stop, target, or the final session of the test window. When both stop and target are
+touched in one daily bar, the stop is assumed to have occurred first.
+
+The archive is flattened: all deployable files are at the repository root so they can be uploaded
+directly to the Atlas GitHub repository without creating folders.
+
 # Atlas — Simplified Recommendations and Strategy Upgrade
 
 This package contains the updated root-level Atlas application files for Railway.
@@ -208,12 +225,3 @@ change; running it does not overwrite saved strategy settings.
 
 ## Durable unified optimizer jobs
 The unified optimizer job state and payload are stored in the configured SQL database (`optimizer_jobs`). The calculation runs in a server-side daemon worker, not in the browser request. Closing the page does not stop it. On service startup, queued/running jobs are re-queued from the saved payload; progress and completed results are persisted. This requires Railway to use a persistent PostgreSQL `DATABASE_URL` (not ephemeral local SQLite storage) for durability across deploys/restarts. The UI reconnects to the latest job through `/api/backtest/optimizer/active`.
-
-## Entry Quality Analysis (Backtesting)
-
-The Backtesting results now include Entry Quality Analysis for closed trades:
-- Entry-score bands: 60–64.9, 65–69.9, 70–74.9, 75–79.9, and 80+.
-- Market regime at entry: BULL, NEUTRAL, or BEAR (based on SPY's 50/200-day trend state available at the signal date).
-- Factor comparison: compares the point-in-time cross-sectional factor percentile at entry for winning versus losing trades, plus top-third versus bottom-third trade outcomes for each factor.
-
-These are descriptive diagnostics, not causal attribution or a recommendation to change live weights. Small sample groups should not be over-interpreted. The feature does not change the live recommendation logic, strategy weights, or optimizer configuration.
