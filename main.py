@@ -2767,13 +2767,32 @@ def _compute_backtest_optimizer(payload:dict[str,Any], job_id:str|None=None):
           "training_avg_drawdown_pct":round(avgdd,2),"holdout_windows":len(hold),
           "holdout_avg_excess_pp":round(sum(hx)/len(hx),2) if hx else None,
           "holdout_beat_spy_pct":round(sum(v>0 for v in hx)/len(hx)*100,1) if hx else None,
+          "holdout_worst_excess_pp":round(min(hx),2) if hx else None,
+          "holdout_avg_drawdown_pct":round(sum(abs(x["max_drawdown_pct"]) for x in hold)/len(hold),2) if hold else None,
           "selection_score":round(objective,3)})
+    # Reliability is a separate holdout-only diagnostic, never a training score.
+    # 40 points for average excess (capped at +10pp), 30 for beat-SPY rate,
+    # 20 for drawdown (0 at 20% average DD), and 10 for positive worst window.
+    for item in grouped:
+        hx=item["holdout_avg_excess_pp"]; beat=item["holdout_beat_spy_pct"]; dd=item["holdout_avg_drawdown_pct"]; worst=item["holdout_worst_excess_pp"]
+        if hx is None or beat is None or dd is None:
+            item["reliability_score"]=None; item["reliability_grade"]="Insufficient holdout"
+        else:
+            excess_points=max(0,min(40,(hx+5)*4))
+            beat_points=max(0,min(30,beat*.30))
+            drawdown_points=max(0,20*(1-min(abs(dd),20)/20))
+            consistency_points=10 if worst is not None and worst>0 else (5 if worst is not None and worst>=-2 else 0)
+            score=round(excess_points+beat_points+drawdown_points+consistency_points,1)
+            item["reliability_score"]=score
+            item["reliability_grade"]="Strong" if score>=70 and hx>0 and beat>=60 else ("Mixed" if score>=45 else "Weak")
     ranked=sorted(grouped,key=lambda x:x["selection_score"],reverse=True)
     best=ranked[0] if ranked else None
+    reliable=sorted([x for x in grouped if x.get("reliability_score") is not None],key=lambda x:x["reliability_score"],reverse=True)
+    best_reliable=reliable[0] if reliable else None
     return {"study":"unified_two_month_optimizer","data_start":str(pd.Timestamp(common[0]).date()),"data_end":str(last.date()),
       "window_count":len(windows),"windows":windows,"profiles_tested":len(profiles),"stop_values":stops,"target_values":targets,
       "minimum_score":60,"simulation_count":len(results),"valid_simulations":len(good),"training_windows":split,
-      "holdout_windows":len(windows)-split,"best":best,"rankings":ranked[:20],"results":good,
+      "holdout_windows":len(windows)-split,"best":best,"best_reliable":best_reliable,"rankings":ranked[:20],"reliability_rankings":reliable[:20],"results":good,
       "methodology":"All eligible entries require a V2 score of at least 60. Signals use prior-session data and enter at the next close. Positions are not sold for rebalance or time expiry; they remain open until the ATR stop, R-multiple target, or final session of that two-month test window. Stop is checked first if both stop and target are touched in one daily bar. The first 67% of chronological windows rank settings; the final 33% are untouched validation.",
       "warnings":list(status.get("warnings",[]))+["Six fixed factor-weight profiles, three ATR stop distances and four profit-target multiples were tested.","Each window starts with the same starting capital; windows are separate simulations, not one compounded portfolio.","Price-derived factors only; no point-in-time fundamentals, commissions, slippage, taxes or dividend cash flows. Results are historical diagnostics, not forecasts."]}
 
