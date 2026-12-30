@@ -2429,6 +2429,10 @@ def backtest(payload:dict[str,Any]):
     rebalance_days=int(payload.get("rebalance_days",5))
     min_score_override=float(payload.get("min_score",strategy["min_score"]))
     min_hold_days=int(payload.get("min_hold_days",0))
+    slippage_bps=float(payload.get("slippage_bps",10.0))
+    commission_per_share=float(payload.get("commission_per_share",0.0))
+    if not (0<=slippage_bps<=100 and 0<=commission_per_share<=1):
+        raise HTTPException(422,"Execution costs must be between 0–100 bps slippage and $0–$1 commission per share.")
     if not (0.5<=stop_atr<=5 and 0.5<=target_r<=5 and 1<=rebalance_days<=30 and 0<=min_hold_days<=60):
         raise HTTPException(422,"Experiment parameters are outside supported ranges.")
     if not math.isfinite(capital) or capital<100 or capital>100000000:
@@ -2554,9 +2558,12 @@ def backtest(payload:dict[str,Any]):
             elif hi>=pos["target"]: reason="TARGET"; exit_px=pos["target"]
             elif (i-pos["entry_i"])>=horizon and not bool(payload.get("hold_until_exit",False)): reason="TIME_EXIT"
             if reason:
-                proceeds=pos["shares"]*exit_px; cost=pos["shares"]*pos["entry"]
-                cash+=proceeds; pnl=proceeds-cost
-                closed.append(pnl); trade_log.append({"date":str(day.date()),"ticker":ticker,"action":"SELL","shares":pos["shares"],"price":round(exit_px,4),"reason":reason,"realized_pnl":round(pnl,2),"entry_price":round(pos["entry"],4),"return_pct":round((exit_px/pos["entry"]-1)*100,2),"holding_days":i-pos["entry_i"]})
+                fill_px=exit_px*(1-slippage_bps/10000)
+                proceeds=pos["shares"]*fill_px
+                exit_fee=pos["shares"]*commission_per_share
+                cost=float(pos.get("entry_cost",pos["shares"]*pos["entry"]))
+                cash+=proceeds-exit_fee; pnl=proceeds-exit_fee-cost
+                closed.append(pnl); trade_log.append({"date":str(day.date()),"ticker":ticker,"action":"SELL","shares":pos["shares"],"price":round(fill_px,4),"reason":reason,"realized_pnl":round(pnl,2),"entry_price":round(pos["entry"],4),"return_pct":round((fill_px/pos["entry"]-1)*100,2),"entry_fee":round(pos.get("entry_fee",0),2),"exit_fee":round(exit_fee,2),"holding_days":i-pos["entry_i"]})
                 del positions[ticker]
         # Rebalance each fifth trading session using yesterday's completed data.
         if (i-(simulation_start_index if requested_start else 0))%rebalance_days==0:
@@ -2575,13 +2582,14 @@ def backtest(payload:dict[str,Any]):
             # Exit names no longer selected only when horizon/stop/target has not already exited.
             for ticker,pos in list(positions.items()):
                 if not bool(payload.get("hold_until_exit",False)) and ticker not in chosen and (i-pos["entry_i"])>=min_hold_days:
-                    px=float(close.loc[day,ticker]); cash+=pos["shares"]*px
-                    pnl=pos["shares"]*(px-pos["entry"]); closed.append(pnl)
-                    trade_log.append({"date":str(day.date()),"ticker":ticker,"action":"SELL","shares":pos["shares"],"price":round(px,4),"reason":"REBALANCE","realized_pnl":round(pnl,2),"entry_price":round(pos["entry"],4),"return_pct":round((px/pos["entry"]-1)*100,2),"holding_days":i-pos["entry_i"]})
+                    px=float(close.loc[day,ticker])*(1-slippage_bps/10000); exit_fee=pos["shares"]*commission_per_share; proceeds=pos["shares"]*px-exit_fee; cost=float(pos.get("entry_cost",pos["shares"]*pos["entry"])); cash+=proceeds
+                    pnl=proceeds-cost; closed.append(pnl)
+                    trade_log.append({"date":str(day.date()),"ticker":ticker,"action":"SELL","shares":pos["shares"],"price":round(px,4),"reason":"REBALANCE","realized_pnl":round(pnl,2),"entry_price":round(pos["entry"],4),"return_pct":round((px/pos["entry"]-1)*100,2),"holding_days":i-pos["entry_i"],"entry_fee":round(pos.get("entry_fee",0),2),"exit_fee":round(exit_fee,2)})
                     del positions[ticker]
             for ticker in chosen:
                 if ticker in positions or len(positions)>=max_positions: continue
-                px=float(close.loc[day,ticker])
+                signal_px=float(frames[ticker].loc[day,"Open"])
+                px=signal_px*(1+slippage_bps/10000)
                 atr=float((high[ticker]-low[ticker]).rolling(14).mean().iloc[i-1])
                 if not math.isfinite(atr) or atr<=0: continue
                 stop=max(0.01,px-stop_atr*atr); target=px+target_r*(px-stop)
@@ -2590,9 +2598,9 @@ def backtest(payload:dict[str,Any]):
                 if not adaptive_sizing: regime_multiplier=1.0
                 shares=min(int((per_position_risk*regime_multiplier)/risk_per_share),int((cap_per_name*regime_multiplier)/px),int(cash/px))
                 if shares<1: continue
-                cost=shares*px; cash-=cost
-                positions[ticker]={"shares":shares,"entry":px,"stop":stop,"target":target,"entry_i":i}
-                trade_log.append({"date":str(day.date()),"ticker":ticker,"action":"BUY","shares":shares,"price":round(px,4),"reason":"TOP_RANKED_SIGNAL","stop":round(stop,4),"target":round(target,4)})
+                entry_fee=shares*commission_per_share; cost=shares*px+entry_fee; cash-=cost
+                positions[ticker]={"shares":shares,"entry":px,"entry_cost":cost,"entry_fee":entry_fee,"stop":stop,"target":target,"entry_i":i}
+                trade_log.append({"date":str(day.date()),"ticker":ticker,"action":"BUY","shares":shares,"price":round(px,4),"reason":"TOP_RANKED_SIGNAL","stop":round(stop,4),"target":round(target,4),"entry_fee":round(entry_fee,2)})
         holdings=sum(pos["shares"]*float(close.loc[day,t]) for t,pos in positions.items())
         equity_rows.append({"date":str(day.date()),"equity":cash+holdings,"cash":cash,"holdings":holdings})
     if not equity_rows: raise HTTPException(502,"No portfolio observations could be simulated.")
@@ -2657,8 +2665,8 @@ def backtest(payload:dict[str,Any]):
         "benchmark_result":benchmark_result,"equity_curve":curve,"trade_log":trade_log[-500:],"open_positions":open_positions,
         "diagnostics":{"by_ticker":by_ticker,"by_exit_reason":by_exit_reason,"stop_review":stop_diagnostics,"rebalance":{"rebalance_exits":rebalance_count,"all_closed_trades":len(sell_trades),"rebalance_share_pct":round(rebalance_count/len(sell_trades)*100,1) if sell_trades else None},"out_of_sample":out_of_sample},
         "regime_summary":{"bull_days":sum(1 for d in dates if regime_series.get(d)=="BULL"),"neutral_days":sum(1 for d in dates if regime_series.get(d)=="NEUTRAL"),"bear_days":sum(1 for d in dates if regime_series.get(d)=="BEAR"),"regime_filter_enabled":regime_filter,"adaptive_sizing_enabled":adaptive_sizing},
-        "settings_used":{"scoring_model":scoring_model,"primary_count":max_positions,"max_loss_pct":strategy["max_loss_pct"],"single_stock_cap_pct":20,"horizon_days":horizon,"stop_atr":stop_atr,"target_r":target_r,"rebalance_days":rebalance_days,"min_score":min_score_override,"min_hold_days":min_hold_days,"weights":weights,"regime_filter":regime_filter,"adaptive_sizing":adaptive_sizing,"universe_size":len(tickers)},
-        "warnings":warnings+["Historical signals use price-only factor proxies. Quality and valuation cannot be reconstructed point-in-time from the available feed.","Daily OHLC simulation uses conservative stop-first handling when stop and target are both touched in one session.","No commissions, slippage, taxes, or dividend cash flows are included. Historical price adjustment behavior depends on the cached Yahoo Finance series."],
+        "settings_used":{"scoring_model":scoring_model,"primary_count":max_positions,"max_loss_pct":strategy["max_loss_pct"],"single_stock_cap_pct":20,"horizon_days":horizon,"stop_atr":stop_atr,"target_r":target_r,"rebalance_days":rebalance_days,"min_score":min_score_override,"min_hold_days":min_hold_days,"slippage_bps_per_side":slippage_bps,"commission_per_share":commission_per_share,"weights":weights,"regime_filter":regime_filter,"adaptive_sizing":adaptive_sizing,"universe_size":len(tickers)},
+        "warnings":warnings+["Historical signals use price-only factor proxies. Quality and valuation cannot be reconstructed point-in-time from the available feed.","Daily OHLC simulation uses conservative stop-first handling when stop and target are both touched in one session.",f"Execution costs modeled at {slippage_bps:g} bps slippage per side and ${commission_per_share:g} commission per share; taxes and dividend cash flows are not modeled. Historical price adjustment behavior depends on the cached Yahoo Finance series."],
         "data_status":"cached_daily_history","as_of":datetime.now(timezone.utc).isoformat()}
 
 
@@ -2725,17 +2733,24 @@ def _compute_backtest_optimizer(payload:dict[str,Any], job_id:str|None=None):
          run={**base,"strategy":strategy,"period":"3y","benchmark":benchmark,"starting_capital":capital,
               "simulation_start":w["start"],"simulation_end":w["end"],"scoring_model":"v2",
               "v2_weights":weights,"min_score":60,"stop_atr":st,"target_r":tg,
-              "rebalance_days":5,"min_hold_days":0,"hold_until_exit":True}
+              "rebalance_days":5,"min_hold_days":0,"hold_until_exit":True,
+              "slippage_bps":10.0,"commission_per_share":0.0}
          try:
           r=backtest(run)
           spy=(r.get("benchmark_result") or {}).get("buy_hold_return_pct")
           reasons=(r.get("diagnostics") or {}).get("by_exit_reason",[])
           reason_counts={x.get("reason"):x.get("trades",0) for x in reasons}
+          sells=[x for x in (r.get("trade_log") or []) if x.get("action")=="SELL"]
+          pnls=[float(x.get("realized_pnl",0)) for x in sells]
+          winners=[x for x in sells if float(x.get("realized_pnl",0))>0]
+          losers=[x for x in sells if float(x.get("realized_pnl",0))<0]
+          holds=[float(x.get("holding_days",0)) for x in sells]
           results.append({**w,"profile_id":pi,"weights":weights,"stop_atr":st,"target_r":tg,
             "return_pct":r["total_return_pct"],"max_drawdown_pct":r["max_drawdown_pct"],
             "win_rate_pct":r["win_rate_pct"],"profit_factor":r["profit_factor"],
             "sharpe":r["sharpe"],"closed_trades":r["closed_trades"],"spy_return_pct":spy,
-            "excess_vs_spy_pp":round(r["total_return_pct"]-(spy or 0),2),"exit_reasons":reason_counts})
+            "excess_vs_spy_pp":round(r["total_return_pct"]-(spy or 0),2),"exit_reasons":reason_counts,
+            "trade_stats":{"closed":len(sells),"wins":len(winners),"losses":len(losers),"average_winner_pnl":round(sum(float(x["realized_pnl"]) for x in winners)/len(winners),2) if winners else 0,"average_loser_pnl":round(sum(float(x["realized_pnl"]) for x in losers)/len(losers),2) if losers else 0,"average_holding_days":round(sum(holds)/len(holds),1) if holds else None,"average_trade_return_pct":round(sum(float(x.get("return_pct",0)) for x in sells)/len(sells),2) if sells else None,"target_exits":sum(1 for x in sells if str(x.get("reason","")).startswith("TARGET")),"stop_exits":sum(1 for x in sells if str(x.get("reason","")).startswith("STOP"))}})
          except HTTPException as e:
           results.append({**w,"profile_id":pi,"weights":weights,"stop_atr":st,"target_r":tg,"error":str(e.detail)})
          completed_runs += 1
@@ -2793,8 +2808,8 @@ def _compute_backtest_optimizer(payload:dict[str,Any], job_id:str|None=None):
       "window_count":len(windows),"windows":windows,"profiles_tested":len(profiles),"stop_values":stops,"target_values":targets,
       "minimum_score":60,"simulation_count":len(results),"valid_simulations":len(good),"training_windows":split,
       "holdout_windows":len(windows)-split,"best":best,"best_reliable":best_reliable,"rankings":ranked[:20],"reliability_rankings":reliable[:20],"results":good,
-      "methodology":"All eligible entries require a V2 score of at least 60. Signals use prior-session data and enter at the next close. Positions are not sold for rebalance or time expiry; they remain open until the ATR stop, R-multiple target, or final session of that two-month test window. Stop is checked first if both stop and target are touched in one daily bar. The first 67% of chronological windows rank settings; the final 33% are untouched validation.",
-      "warnings":list(status.get("warnings",[]))+["Six fixed factor-weight profiles, three ATR stop distances and four profit-target multiples were tested.","Each window starts with the same starting capital; windows are separate simulations, not one compounded portfolio.","Price-derived factors only; no point-in-time fundamentals, commissions, slippage, taxes or dividend cash flows. Results are historical diagnostics, not forecasts."]}
+      "methodology":"All eligible entries require a V2 score of at least 60. Signals use prior-session data and enter at the next session open with 10 bps slippage per side. Positions are not sold for rebalance or time expiry; they remain open until the ATR stop, R-multiple target, or final session of that two-month test window. Stop is checked first if both stop and target are touched in one daily bar. The first 67% of chronological windows rank settings; the final 33% are untouched validation.",
+      "warnings":list(status.get("warnings",[]))+["Six fixed factor-weight profiles, three ATR stop distances and four profit-target multiples were tested.","Each window starts with the same starting capital; windows are separate simulations, not one compounded portfolio.","Execution assumes next-session-open entries and 10 bps slippage on each buy and sell; commissions are set to $0 per share. Taxes and dividend cash flows are not modeled. Price-derived factors only; results are historical diagnostics, not forecasts."]}
 
 
 def _persist_optimizer_job(job_id: str, changes: dict[str, Any]):
