@@ -204,3 +204,7 @@ ends. The stop is assumed to execute first when both levels are touched in one d
 The first 67% of windows rank parameter sets; the final 33% are reported as holdout
 validation. This is a historical research tool, not a forecast or an automatic strategy
 change; running it does not overwrite saved strategy settings.
+
+
+## Durable unified optimizer jobs
+The unified optimizer job state and payload are stored in the configured SQL database (`optimizer_jobs`). The calculation runs in a server-side daemon worker, not in the browser request. Closing the page does not stop it. On service startup, queued/running jobs are re-queued from the saved payload; progress and completed results are persisted. This requires Railway to use a persistent PostgreSQL `DATABASE_URL` (not ephemeral local SQLite storage) for durability across deploys/restarts. The UI reconnects to the latest job through `/api/backtest/optimizer/active`.

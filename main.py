@@ -225,6 +225,10 @@ def init_db():
             total_value REAL NOT NULL, contributed_capital REAL NOT NULL,
             profit_loss REAL NOT NULL
         )"""))
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS optimizer_jobs (
+            job_id TEXT PRIMARY KEY, status TEXT NOT NULL, payload TEXT NOT NULL,
+            state TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        )"""))
         snapshot_columns = {column["name"] for column in inspect(conn).get_columns("account_value_snapshots")}
         for column in ("realized_pnl", "unrealized_pnl"):
             if column not in snapshot_columns:
@@ -2739,6 +2743,7 @@ def _compute_backtest_optimizer(payload:dict[str,Any], job_id:str|None=None):
           with _OPTIMIZER_LOCK:
            job=_OPTIMIZER_JOBS.get(job_id)
            if job: job.update({"status":"running","progress":completed_runs,"total":total_runs,"percent":round(completed_runs/total_runs*100,1),"current_window":wi+1,"current_profile":pi,"message":f"Testing window {wi+1}/{len(windows)} · profile {pi}/{len(profiles)} · stop {st} ATR · target {tg}R"})
+          _persist_optimizer_job(job_id, {"status":"running","progress":completed_runs,"total":total_runs,"percent":round(completed_runs/total_runs*100,1),"current_window":wi+1,"current_profile":pi,"message":f"Testing window {wi+1}/{len(windows)} · profile {pi}/{len(profiles)} · stop {st} ATR · target {tg}R"})
     good=[x for x in results if "error" not in x]
     # Rank each complete parameter set by average window excess, consistency,
     # drawdown and worst window. A separate final four windows are held out.
@@ -2773,34 +2778,96 @@ def _compute_backtest_optimizer(payload:dict[str,Any], job_id:str|None=None):
       "warnings":list(status.get("warnings",[]))+["Six fixed factor-weight profiles, three ATR stop distances and four profit-target multiples were tested.","Each window starts with the same starting capital; windows are separate simulations, not one compounded portfolio.","Price-derived factors only; no point-in-time fundamentals, commissions, slippage, taxes or dividend cash flows. Results are historical diagnostics, not forecasts."]}
 
 
+def _persist_optimizer_job(job_id: str, changes: dict[str, Any]):
+    """Persist optimizer status so browser closure and service restarts do not lose the job."""
+    with _OPTIMIZER_LOCK:
+        job = _OPTIMIZER_JOBS.setdefault(job_id, {"job_id": job_id})
+        job.update(changes)
+        snapshot = dict(job)
+    now = datetime.now(timezone.utc).isoformat()
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE optimizer_jobs SET status=:s,state=:j,updated_at=:u WHERE job_id=:i"),
+                     {"s": snapshot.get("status", "queued"), "j": json.dumps(snapshot), "u": now, "i": job_id})
+
+
 def _optimizer_worker(job_id:str, payload:dict[str,Any]):
     try:
+        _persist_optimizer_job(job_id, {"status":"running", "message":"Optimizer running on the Atlas server. You can safely close this page."})
         result=_compute_backtest_optimizer(payload, job_id)
         with _OPTIMIZER_LOCK:
-            job=_OPTIMIZER_JOBS.get(job_id)
-            if job: job.update({"status":"completed","progress":job.get("total",0),"percent":100,"message":"Optimizer complete.","result":result,"completed_at":datetime.now(timezone.utc).isoformat()})
+            job=_OPTIMIZER_JOBS.get(job_id, {})
+            final={**job,"status":"completed","progress":job.get("total",0),"percent":100,
+                   "message":"Optimizer complete.","result":result,"completed_at":datetime.now(timezone.utc).isoformat()}
+            _OPTIMIZER_JOBS[job_id]=final
+        _persist_optimizer_job(job_id, final)
     except Exception as exc:
         logging.exception("Unified optimizer job %s failed",job_id)
-        with _OPTIMIZER_LOCK:
-            job=_OPTIMIZER_JOBS.get(job_id)
-            if job: job.update({"status":"failed","error":str(exc)[:1200],"message":"Optimizer failed.","completed_at":datetime.now(timezone.utc).isoformat()})
+        _persist_optimizer_job(job_id, {"status":"failed","error":str(exc)[:1200],
+            "message":"Optimizer failed.","completed_at":datetime.now(timezone.utc).isoformat()})
+
+
+def _launch_optimizer_worker(job_id: str, payload: dict[str, Any]):
+    with _OPTIMIZER_LOCK:
+        existing = _OPTIMIZER_JOBS.get(job_id, {})
+        if existing.get("worker_started"):
+            return
+        existing["worker_started"] = True
+        _OPTIMIZER_JOBS[job_id] = existing
+    thread = threading.Thread(target=_optimizer_worker, args=(job_id, payload),
+                              name=f"atlas-optimizer-{job_id[:8]}", daemon=True)
+    thread.start()
 
 
 @app.post("/api/backtest/optimizer")
-def start_backtest_optimizer(payload:dict[str,Any], background_tasks:BackgroundTasks):
+def start_backtest_optimizer(payload:dict[str,Any]):
     job_id=str(uuid.uuid4())
+    now=datetime.now(timezone.utc).isoformat()
+    state={"job_id":job_id,"status":"queued","progress":0,"total":864,"percent":0,
+           "message":"Queued on the Atlas server. You can safely close this page.","created_at":now}
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO optimizer_jobs(job_id,status,payload,state,created_at,updated_at) VALUES (:i,'queued',:p,:s,:n,:n)"),
+                     {"i":job_id,"p":json.dumps(payload),"s":json.dumps(state),"n":now})
     with _OPTIMIZER_LOCK:
-        _OPTIMIZER_JOBS[job_id]={"job_id":job_id,"status":"queued","progress":0,"total":864,"percent":0,"message":"Queued unified two-month optimizer."}
-    background_tasks.add_task(_optimizer_worker,job_id,dict(payload))
-    return {"job_id":job_id,"status":"queued","progress":0,"total":864,"percent":0,"message":"Unified two-month optimizer queued."}
+        _OPTIMIZER_JOBS[job_id]=state
+    _launch_optimizer_worker(job_id,dict(payload))
+    return state
+
+
+@app.get("/api/backtest/optimizer/active")
+def get_active_backtest_optimizer():
+    with engine.connect() as conn:
+        row=conn.execute(text("SELECT state FROM optimizer_jobs ORDER BY CASE WHEN status IN ('queued','running') THEN 0 ELSE 1 END, created_at DESC LIMIT 1")).first()
+    if not row:
+        return {"status":"none"}
+    try: return json.loads(row[0])
+    except Exception: return {"status":"none"}
 
 
 @app.get("/api/backtest/optimizer/{job_id}")
 def get_backtest_optimizer(job_id:str):
-    with _OPTIMIZER_LOCK:
-        job=_OPTIMIZER_JOBS.get(job_id)
-        if job is None: raise HTTPException(404,"Optimizer job not found. It may have expired after a server restart.")
-        return dict(job)
+    with engine.connect() as conn:
+        row=conn.execute(text("SELECT state FROM optimizer_jobs WHERE job_id=:i"),{"i":job_id}).first()
+    if not row: raise HTTPException(404,"Optimizer job not found.")
+    try: job=json.loads(row[0])
+    except Exception: raise HTTPException(500,"Saved optimizer status could not be read.")
+    with _OPTIMIZER_LOCK: _OPTIMIZER_JOBS[job_id]=job
+    return job
+
+
+@app.on_event("startup")
+def resume_persisted_optimizer_jobs():
+    """Resume queued/running jobs after a Railway process restart."""
+    with engine.connect() as conn:
+        rows=conn.execute(text("SELECT job_id,payload,state FROM optimizer_jobs WHERE status IN ('queued','running') ORDER BY created_at ASC")).all()
+    for job_id,payload_raw,state_raw in rows:
+        try:
+            payload=json.loads(payload_raw); state=json.loads(state_raw)
+            state.update({"status":"queued","message":"Resuming optimizer after server restart…"})
+            with _OPTIMIZER_LOCK: _OPTIMIZER_JOBS[job_id]=state
+            _persist_optimizer_job(job_id,state)
+            _launch_optimizer_worker(job_id,payload)
+        except Exception:
+            logging.exception("Could not resume optimizer job %s",job_id)
 
 
 @app.post("/api/backtest/rolling-study")
